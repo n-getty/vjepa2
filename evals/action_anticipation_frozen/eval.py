@@ -22,6 +22,7 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.nn.parallel import DistributedDataParallel
 
@@ -38,12 +39,68 @@ logging.basicConfig()
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-_GLOBAL_SEED = 0
+# Probe seed from VJEPA_PROBE_SEED, the same knob every other probe in this
+# repo reads, so a multi-seed sweep varies the head init and data order
+# instead of silently repeating seed 0 .
+_GLOBAL_SEED = int(os.environ.get("VJEPA_PROBE_SEED", "0"))
 random.seed(_GLOBAL_SEED)
 np.random.seed(_GLOBAL_SEED)
 torch.manual_seed(_GLOBAL_SEED)
-torch.cuda.manual_seed(_GLOBAL_SEED)
 torch.backends.cudnn.benchmark = True
+logger.warning("PROBE SEED = %d (VJEPA_PROBE_SEED=%s)",
+               _GLOBAL_SEED, os.environ.get("VJEPA_PROBE_SEED", "<unset, default 0>"))
+
+
+def _gather_dump_rows(dump_rows, num_heads, device):
+    """Gather per-rank (row, gt, [pred per head]) tuples to every rank.
+
+    Fixed-shape padded int64 all_gather, NOT all_gather_object: the pickle
+    path corrupts payloads on Aurora oneCCL . Every rank must call this -- it is a collective -- so it is
+    invoked unconditionally, never behind a rank-dependent branch.
+    """
+    import torch.distributed as dist
+
+    width = 2 + num_heads
+    local = torch.tensor([[r, g, *p] for r, g, p in dump_rows], dtype=torch.long).reshape(-1, width)
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        return local
+    local = local.to(device)
+    n = torch.tensor([local.shape[0]], dtype=torch.long, device=device)
+    ns = [torch.zeros_like(n) for _ in range(dist.get_world_size())]
+    dist.all_gather(ns, n)
+    maxn = int(max(int(x.item()) for x in ns))
+    pad = torch.full((maxn, width), -1, dtype=torch.long, device=device)
+    pad[: local.shape[0]] = local
+    outs = [torch.empty_like(pad) for _ in ns]
+    dist.all_gather(outs, pad)
+    return torch.cat([o[: int(k.item())] for o, k in zip(outs, ns)], dim=0).cpu()
+
+
+def _write_dump(path, gathered):
+    """One line per CSV row: `row gt pred_head0 pred_head1 ...`, de-duplicated.
+
+    The val sampler pads its last shard by wrapping, so a few rows arrive
+    twice; with the head frozen during val they carry identical predictions,
+    and keeping the first copy is exact.
+    """
+    seen = {}
+    for rec in gathered.tolist():
+        seen.setdefault(rec[0], rec)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        for r in sorted(seen):
+            f.write(" ".join(str(v) for v in seen[r]) + "\n")
+    os.replace(tmp, path)
+    return len(seen)
+
+
+def _max_mem_mb():
+    """Peak allocated memory in MiB for the active accelerator, 0.0 on CPU."""
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        return torch.xpu.max_memory_allocated() / 1024.0**2
+    if torch.cuda.is_available():
+        return torch.cuda.max_memory_allocated() / 1024.0**2
+    return 0.0
 
 
 pp = pprint.PrettyPrinter(indent=4)
@@ -132,14 +189,24 @@ def main(args_eval, resume_preempt=False):
     except Exception:
         pass
 
-    if not torch.cuda.is_available():
-        device = torch.device("cpu")
-    else:
+    # Device selection: prefer XPU (Aurora) then CUDA then CPU. On XPU the
+    # launcher pins one tile per rank via ZE_AFFINITY_MASK before import, so the
+    # only valid index is 0 (xpu:0), NOT local_rank -- mirrors
+    # evals/video_classification_frozen/eval.py. Without this branch an Aurora
+    # run silently trained on CPU.
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        device = torch.device("xpu:0")
+        torch.xpu.set_device(0)
+    elif torch.cuda.is_available():
         device = torch.device("cuda:0")
         torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
 
     world_size, rank = init_distributed()
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+    # Machine-checkable: launchers grep this to fail a run that fell back to CPU.
+    logger.info(f"anticipation eval device: {device.type}")
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "action_anticipation_frozen/")
@@ -255,6 +322,15 @@ def main(args_eval, resume_preempt=False):
         persistent_workers=False,
     )
     ipe = train_loader.num_batches
+    # Smoke-only cap on TRAIN iterations (VJEPA_ANTIC_MAX_TRAIN_ITERS). A full
+    # epoch here is ~52 min at 6.8 s/iter, which leaves no room in a 1 h debug
+    # slot for the val pass + row dump + scorer that a smoke test exists to
+    # exercise. Val is never capped: the scorer requires every row. Unset in
+    # production, so production epochs are unchanged.
+    _cap = os.environ.get("VJEPA_ANTIC_MAX_TRAIN_ITERS")
+    if _cap:
+        logger.warning(f"SMOKE: capping train iterations per epoch {ipe} -> {min(ipe, int(_cap))}")
+        ipe = min(ipe, int(_cap))
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
     _, val_loader, _ = init_data(
         dataset=dataset,
@@ -269,7 +345,10 @@ def main(args_eval, resume_preempt=False):
         crop_size=resolution,
         world_size=world_size,
         rank=rank,
-        num_workers=num_workers,
+        # Forked val-loader workers are the verified trigger of the silent XCCL
+        # all_reduce corruption at ppn>=6 (docs/BUGREPORT_XCCL_ALLREDUCE_SILENT_WRONG_RESULT.md);
+        # num_workers=0 on val is the workaround. Train workers are unaffected.
+        num_workers=int(os.environ.get("VJEPA_ANTIC_VAL_WORKERS", 0)),
         pin_mem=pin_mem,
         persistent_workers=False,
     )
@@ -344,7 +423,9 @@ def main(args_eval, resume_preempt=False):
             )
 
         # report val action anticipation (AA)
+        dump_rows = [] if not action_is_verb_noun else None
         val_metrics = validate(
+            dump_rows=dump_rows,
             action_is_verb_noun=action_is_verb_noun,
             ipe=val_ipe,
             device=device,
@@ -360,19 +441,35 @@ def main(args_eval, resume_preempt=False):
             action_classes=action_classes,
             criterion=criterion,
         )
+        # Per-row val predictions for the offline scorer
+        # (an offline scorer), one file per epoch so a
+        # fixed-epoch readout never depends on which epoch happened to be last.
+        if dump_rows is not None:
+            gathered = _gather_dump_rows(dump_rows, len(classifiers), device)
+            if rank == 0:
+                _dp = os.path.join(folder, f"val_rows_e{epoch + 1:03d}.txt")
+                n_unique = _write_dump(_dp, gathered)
+                logger.info(f"val row dump: {n_unique} unique rows -> {_dp}")
         if val_only:
-            logger.info(
-                "val acc (v/n): %.1f%% (%.1f%% %.1f%%) "
-                "val recall (v/n): %.1f%% (%.1f%% %.1f%%) "
-                % (
-                    val_metrics["action"]["accuracy"],
-                    val_metrics["verb"]["accuracy"],
-                    val_metrics["noun"]["accuracy"],
-                    val_metrics["action"]["recall"],
-                    val_metrics["verb"]["recall"],
-                    val_metrics["noun"]["recall"],
+            if action_is_verb_noun:
+                logger.info(
+                    "val acc (v/n): %.1f%% (%.1f%% %.1f%%) "
+                    "val recall (v/n): %.1f%% (%.1f%% %.1f%%) "
+                    % (
+                        val_metrics["action"]["accuracy"],
+                        val_metrics["verb"]["accuracy"],
+                        val_metrics["noun"]["accuracy"],
+                        val_metrics["action"]["recall"],
+                        val_metrics["verb"]["recall"],
+                        val_metrics["noun"]["recall"],
+                    )
                 )
-            )
+            else:
+                # action-only metrics carry no verb/noun keys
+                logger.info(
+                    "val acc: %.1f%% val recall: %.1f%%"
+                    % (val_metrics["action"]["accuracy"], val_metrics["action"]["recall"])
+                )
             return
 
         if action_is_verb_noun:
@@ -441,6 +538,49 @@ def main(args_eval, resume_preempt=False):
         save_checkpoint(epoch + 1)
 
 
+def _finite_features(model, feats, clips, anticipation_times, udata, where, itr, device):
+    """Frozen-encoder features must be finite. On a non-finite batch, log which
+    rows/ranks and whether the INPUT was finite, then recompute once: a finite
+    retry means a transient kernel glitch (logged loudly, run continues); a
+    repeat means the data/forward is deterministically bad and we abort with
+    the evidence instead of an anonymous exit(1) from the classifier."""
+    if torch.isfinite(feats).all():
+        return feats
+    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+    per_sample = torch.isfinite(feats.reshape(feats.shape[0], -1)).all(dim=1).tolist()
+    rows = udata[2].tolist() if torch.is_tensor(udata[2]) else None
+    logger.error(
+        f"[nonfinite] {where} itr {itr} rank {rank}: feature finite per sample={per_sample} "
+        f"csv_rows={rows} input_finite={bool(torch.isfinite(clips.float()).all())}"
+    )
+    retry = model(clips, anticipation_times)
+    ok = bool(torch.isfinite(retry).all())
+    logger.error(f"[nonfinite] {where} itr {itr} rank {rank}: retry finite={ok}")
+    if not ok:
+        raise RuntimeError(
+            f"[nonfinite] {where} itr {itr} rank {rank} csv_rows={rows}: encoder/predictor "
+            "features are non-finite on recompute -- deterministic, not a transient glitch"
+        )
+    return retry
+
+
+def _participant_sentinel(device, where):
+    """Sum 1.0 over all ranks and require == world_size. The silent XCCL
+    corruption returns a wrong all_reduce result with rc=0; a constant makes it
+    visible. Raises instead of training/scoring on a corrupted collective."""
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    t = torch.ones(1, device=device, dtype=torch.float32)
+    dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    got, want = float(t.item()), dist.get_world_size()
+    if got != want:
+        raise RuntimeError(
+            f"[sentinel] {where}: participant all_reduce returned {got}, expected "
+            f"world_size={want} -- XCCL collective is returning wrong results; aborting "
+            "rather than producing numbers nobody can trust."
+        )
+
+
 def train_one_epoch(
     action_is_verb_noun,
     ipe,
@@ -468,6 +608,7 @@ def train_one_epoch(
     data_elapsed_time_meter = AverageMeter()
 
     for itr in range(ipe):
+        _participant_sentinel(device, f"train itr {itr}")
         itr_start_time = time.time()
 
         try:
@@ -479,7 +620,7 @@ def train_one_epoch(
         [s.step() for s in scheduler]
         [wds.step() for wds in wd_scheduler]
 
-        with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
 
             # Format of udata: ("video", "verb", "noun", "anticipation_time_sec")
             clips = udata[0].to(device)
@@ -508,6 +649,7 @@ def train_one_epoch(
             # Forward and prediction
             with torch.no_grad():
                 outputs = model(clips, anticipation_times)
+                outputs = _finite_features(model, outputs, clips, anticipation_times, udata, 'train', itr, device)
             outputs = [c(outputs) for c in classifiers]
 
         # Compute loss & update weights
@@ -550,7 +692,7 @@ def train_one_epoch(
                         max([a["recall"] for a in action_metrics]),
                         max([v["recall"] for v in verb_metrics]),
                         max([n["recall"] for n in noun_metrics]),
-                        torch.cuda.max_memory_allocated() / 1024.0**2,
+                        _max_mem_mb(),
                         data_elapsed_time_meter.avg,
                     )
                 )
@@ -565,7 +707,7 @@ def train_one_epoch(
                         itr,
                         max([a["accuracy"] for a in action_metrics]),
                         max([a["recall"] for a in action_metrics]),
-                        torch.cuda.max_memory_allocated() / 1024.0**2,
+                        _max_mem_mb(),
                         data_elapsed_time_meter.avg,
                     )
                 )
@@ -609,6 +751,7 @@ def validate(
     verb_classes,
     action_classes,
     criterion,
+    dump_rows=None,
 ):
     logger.info("Running val...")
     _data_loader = iter(data_loader)
@@ -620,13 +763,14 @@ def validate(
     action_metric_loggers = [ClassMeanRecall(num_classes=len(action_classes), device=device, k=5) for _ in classifiers]
 
     for itr in range(ipe):
+        _participant_sentinel(device, f"val itr {itr}")
         try:
             udata = next(_data_loader)
         except Exception:
             _data_loader = iter(data_loader)
             udata = next(_data_loader)
 
-        with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bfloat16):
             # Format of udata: ("video", "verb", "noun", "anticipation_time_sec")
             clips = udata[0].to(device)
             anticipation_times = udata[-1].to(device)  # [B]
@@ -649,6 +793,7 @@ def validate(
 
             # Forward and prediction
             outputs = model(clips, anticipation_times)
+            outputs = _finite_features(model, outputs, clips, anticipation_times, udata, 'val', itr, device)
             outputs = [c(outputs) for c in classifiers]
 
             if action_is_verb_noun:
@@ -658,6 +803,16 @@ def validate(
                 loss = verb_loss + noun_loss + action_loss
             else:
                 loss = sum([criterion(o["action"], action_labels) for o in outputs])
+                # Per-row top-1 per head, keyed by CSV row index (the loader's
+                # collate puts it at udata[2]). The top-5 ClassMeanRecall below
+                # is near-saturated over 11 phases and cannot score the
+                # transition subset; the offline scorer reads these instead.
+                if dump_rows is not None and len(udata) >= 4:
+                    _rows = udata[2].tolist()
+                    _gt = action_labels.tolist()
+                    _pred = [o["action"].argmax(dim=1).tolist() for o in outputs]
+                    for j, r in enumerate(_rows):
+                        dump_rows.append((r, _gt[j], [p[j] for p in _pred]))
 
             action_metrics = [m(o["action"], action_labels) for o, m in zip(outputs, action_metric_loggers)]
             if action_is_verb_noun:
@@ -683,7 +838,7 @@ def validate(
                         loss,
                         verb_loss,
                         noun_loss,
-                        torch.cuda.max_memory_allocated() / 1024.0**2,
+                        _max_mem_mb(),
                     )
                 )
             else:
@@ -698,7 +853,7 @@ def validate(
                         max([a["accuracy"] for a in action_metrics]),
                         max([a["recall"] for a in action_metrics]),
                         loss,
-                        torch.cuda.max_memory_allocated() / 1024.0**2,
+                        _max_mem_mb(),
                     )
                 )
 

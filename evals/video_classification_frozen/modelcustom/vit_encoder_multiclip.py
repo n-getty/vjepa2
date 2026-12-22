@@ -32,6 +32,7 @@ import torch.nn as nn
 import src.models.vision_transformer as vit
 from src.masks.utils import apply_masks
 from src.models.utils.pos_embs import get_1d_sincos_pos_embed
+from src.utils.checkpoint_loader import load_encoder_state_dict, strip_encoder_prefixes
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -57,16 +58,12 @@ def init_module(
 
     pretrained_dict = checkpoint[enc_ckp_key]
     # --
-    pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
-    pretrained_dict = {k.replace("backbone.", ""): v for k, v in pretrained_dict.items()}
-    for k, v in model.state_dict().items():
-        if k not in pretrained_dict:
-            logger.info(f'key "{k}" could not be found in loaded state dict')
-        elif pretrained_dict[k].shape != v.shape:
-            logger.info(f'key "{k}" is of different shape in model and loaded state dict')
-            pretrained_dict[k] = v
-    msg = model.load_state_dict(pretrained_dict, strict=False)
-    logger.info(f"loaded pretrained model with msg: {msg}")
+    # strip_encoder_prefixes also removes `model.` (ClipAggregation), which an
+    # FT probe checkpoint's `encoder` key carries -- without it nothing matches
+    # and strict=False silently yields a RANDOM encoder. load_encoder_state_dict
+    # raises instead of letting that through.
+    pretrained_dict = strip_encoder_prefixes(pretrained_dict)
+    load_encoder_state_dict(model, pretrained_dict, source=f"{enc_ckp_key}@init_module")
     print(model)
 
     model = ClipAggregation(
@@ -76,6 +73,22 @@ def init_module(
     )
     del checkpoint
     return model
+
+
+# ----------------------------------------------------------------------------
+# `preserve_clip_dim`
+# -----------------------------------------------------------------------------
+# Default behaviour (`preserve_clip_dim=False`): each spatial view of
+# `multiviews_postprocess` is `[B, num_clips*T_clip*S, D]` (clip + time
+# flattened together). That works for the AttentiveClassifier path because the
+# head pools the full token sequence with a learned query.
+#
+# A per-frame head needs per-clip access: it pools spatial tokens
+# *per (clip, time) step*, then runs a temporal stack across
+# `num_clips * T_clip` steps. Setting `preserve_clip_dim=True` makes the
+# wrapper return `[B, num_clips, T_clip*S, D]` so the head can reshape and
+# pool unambiguously.
+# -----------------------------------------------------------------------------
 
 
 class ClipAggregation(nn.Module):
@@ -89,12 +102,17 @@ class ClipAggregation(nn.Module):
         tubelet_size=2,
         max_frames=128,
         use_pos_embed=False,
+        preserve_clip_dim=False,
     ):
         super().__init__()
         self.model = model
         self.tubelet_size = tubelet_size
         self.embed_dim = embed_dim = model.embed_dim
         self.num_heads = model.num_heads
+        # When True, multiviews_postprocess returns per-clip token tensors
+        # of shape [B, num_clips, T_clip*S, D] instead of flattening clip+time.
+        # Used by per-frame heads.
+        self.preserve_clip_dim = preserve_clip_dim
 
         # 1D-temporal pos-embedding
         self.pos_embed = None
@@ -130,10 +148,28 @@ class ClipAggregation(nn.Module):
                     all_outputs[j].append(o[j * B : (j + 1) * B])
 
             for i, outputs in enumerate(all_outputs):
-                # Concatenate along temporal dimension
+                # `outputs` is a list of length num_clips, each [B, T*S, D] (post-reshape).
                 outputs = [o.reshape(B, T, S, D) for o in outputs]
+
+                if self.preserve_clip_dim:
+                    # Per-frame path: keep clip axis separate.
+                    # Result: [B, num_clips, T*S, D].
+                    per_clip = [o.reshape(B, T * S, D) for o in outputs]
+                    stacked = torch.stack(per_clip, dim=1)
+                    if (self.pos_embed is not None) and (clip_indices is not None):
+                        _indices = [c[:, :: self.tubelet_size] for c in clip_indices]
+                        pos_embed = self.pos_embed.repeat(B, 1, 1)  # [B, max_T, D]
+                        pos_embed = apply_masks(pos_embed, _indices, concat=False)  # list([B, T, D])
+                        pos_per_clip = [
+                            pe.unsqueeze(2).repeat(1, 1, S, 1).reshape(B, T * S, D)
+                            for pe in pos_embed
+                        ]
+                        stacked = stacked + torch.stack(pos_per_clip, dim=1)
+                    all_outputs[i] = stacked
+                    continue
+
+                # Default path: flatten clip + time -> [B, num_clips*T*S, D].
                 outputs = torch.cat(outputs, dim=1).flatten(1, 2)
-                # Compute positional embedding
                 if (self.pos_embed is not None) and (clip_indices is not None):
                     _indices = [c[:, :: self.tubelet_size] for c in clip_indices]
                     pos_embed = self.pos_embed.repeat(B, 1, 1)  # [B, max_T, D]

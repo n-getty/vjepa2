@@ -3,10 +3,134 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.layers import drop_path
+
+# Chunked-flash path for the AC predictor's block-causal attention
+# (ACRoPEAttention below). Independent of app/vjepa_2_1's VJEPA_USE_XPU_FLASH --
+# that flag's kernel only accepts is_causal/window_size/alibi_slopes, no
+# arbitrary attn_mask, so it has never applied to this block-causal path.
+#
+# The block-causal mask built by build_action_block_causal_attention_mask
+# decomposes losslessly into T separate MASKLESS dense attention calls: for
+# frame t, query = frame t's tokens only, key/value = concat(frames 0..t),
+# attn_mask=None, is_causal=False (every query keeps exactly its original
+# allowed key set -- the mask has no intra-frame restriction, so softmax
+# normalization is unaffected). Each maskless chunk is then eligible for
+# Aurora's native XPU flash kernel by the same dtype/head_dim criteria as the
+# encoder path. See tests/models/test_ac_chunked_attention.py for the forward
+# + backward parity proof this relies on, and
+# docs/xpu_flash_attention_porting_guide.md for the general porting context.
+#
+# DEFAULT ON for XPU (opt out with VJEPA_AC_USE_XPU_FLASH=0; a no-op on CUDA/CPU because
+# eligibility requires an xpu tensor). Why on: the AC predictor's masked attention only ran
+# fused on the old stack because app/main_dist_aurora.py imports IPEX (torch 2.10); torch 2.13
+# does not ship IPEX, falls to the unfused math path (~32 GiB/layer at T=15, B=2) and OOMs
+# in backward. Validated on hardware 2026-10-16 (torch 2.13): forward cos 0.999997
+# (scripts/gate_flash_sdpa_ac_xpu.py), backward dq/dk/dv relL2 <= 0.5% vs an FP32 reference,
+# no worse than 3x bf16 math (scripts/gate_flash_bwd_ac_xpu.py), and a 20-iteration real
+# training run tracks the IPEX run's loss to <=0.03%. See memory ac-predictor-chunked-flash-attention.
+_AC_USE_XPU_FLASH = os.environ.get("VJEPA_AC_USE_XPU_FLASH", "1") == "1"
+
+# Kernel head dims. 32 added after forward (cos 0.999997) and backward (relL2 <= 0.5%) checks
+# on torch 2.13 at the CMR/2B AC shape (384 dim / 12 heads); the encoder path keeps its own set.
+_AC_XPU_FLASH_HEAD_DIMS = (32, 64, 96, 128, 192, 256)
+
+try:
+    from torch.nn.attention import sdpa_kernel, SDPBackend  # noqa: F401
+
+    _AC_XPU_FLASH_IMPORTS_OK = True
+except Exception:  # pragma: no cover - old torch without the attention API
+    _AC_XPU_FLASH_IMPORTS_OK = False
+
+_AC_XPU_FLASH_LOGGED = False
+
+
+def _ac_to_bshd_memory(t):
+    """Coerce a [B, H, S, D] tensor to BSHD memory layout (stride-only; see
+    app/vjepa_2_1/models/utils/modules.py::_to_bshd_memory for the full
+    rationale -- this changes only memory stride, not the attended axis)."""
+    if t.transpose(1, 2).is_contiguous():
+        return t
+    return t.transpose(1, 2).contiguous().transpose(1, 2)
+
+
+def _ac_xpu_flash_eligible(q, dropout_p):
+    """Eligibility for a single maskless per-frame chunk. dropout_p==0.0 is
+    required: splitting one masked SDPA call into T calls changes how dropout
+    randomness is sampled (T independent masks vs. one), so parity does NOT
+    hold under nonzero dropout even though the mask decomposition itself is
+    exact (see tests/models/test_ac_chunked_attention.py
+    ::test_dropout_breaks_the_decomposition_invariant). Production AC configs
+    leave dropout at 0.0 today, but this must be an explicit gate, not an
+    assumption."""
+    return (
+        _AC_USE_XPU_FLASH
+        and _AC_XPU_FLASH_IMPORTS_OK
+        and q.device.type == "xpu"
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[-1] in _AC_XPU_FLASH_HEAD_DIMS
+        and dropout_p == 0.0
+    )
+
+
+def _ac_chunked_block_causal_sdpa(q, k, v, T, N_T, dropout_p=0.0):
+    """Block-causal attention as T separate per-frame dense calls on
+    already-merged q/k/v (post qkv-projection, RoPE rotation, and the
+    action-token merge_() in ACRoPEAttention.forward -- none of that upstream
+    logic needs to change). query=frame t, growing KV=frames 0..t,
+    attn_mask=None. Forces the native XPU flash kernel when eligible, else
+    falls through to the default SDPA dispatch (bit-identical to a single
+    masked call off the flag, see test_chunked_sdpa_matches_wired_module_forward
+    and the backward-parity test in the same file)."""
+    global _AC_XPU_FLASH_LOGGED
+    use_flash = _ac_xpu_flash_eligible(q[..., :N_T, :], dropout_p)
+    if use_flash:
+        # Coerce to BSHD memory ONCE for the whole sequence, then slice views. Coercing each
+        # growing k/v prefix separately saved ~(T+1)/2 x the k/v bytes per layer for backward
+        # (about 0.63 GiB/layer at T=15, B=2, 19 heads), which dominated activation memory
+        # once checkpointing is off. Slicing the sequence axis keeps the last-dim stride 1.
+        q, k, v = _ac_to_bshd_memory(q), _ac_to_bshd_memory(k), _ac_to_bshd_memory(v)
+        if not _AC_XPU_FLASH_LOGGED:
+            _AC_XPU_FLASH_LOGGED = True
+            print("[vjepa2] ac_xpu_flash=engaged (native SYCL-TLA fused SDPA, chunked block-causal)", flush=True)
+    outs = []
+    for t in range(T):
+        q_t = q[..., t * N_T : (t + 1) * N_T, :]
+        k_t = k[..., : (t + 1) * N_T, :]
+        v_t = v[..., : (t + 1) * N_T, :]
+        if use_flash:
+            with sdpa_kernel([SDPBackend.FLASH_ATTENTION]):
+                outs.append(
+                    F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=None, dropout_p=dropout_p, is_causal=False)
+                )
+        else:
+            outs.append(
+                F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=None, dropout_p=dropout_p, is_causal=False)
+            )
+    return torch.cat(outs, dim=-2)
+
+
+def _sdp_kernel_ctx():
+    """Device-agnostic context for scaled_dot_product_attention.
+
+    The upstream code wrapped SDPA in `torch.backends.cuda.sdp_kernel()`, which
+    is CUDA-scoped AND now deprecated. On XPU (Aurora) it is a no-op that does
+    NOT select a kernel — the backbone's 48 attention blocks were entering a
+    dead CUDA context and falling through to the default XPU dispatch anyway
+    (verified: default dispatch is correct, cos=1.0 vs reference, ~0.76ms/call).
+    So: on CUDA keep the (still-functional) kernel-selection context; everywhere
+    else (XPU/CPU) use a nullcontext and let PyTorch's per-device dispatcher pick
+    the kernel. Pure correctness/cleanliness — not a throughput change.
+    """
+    if torch.cuda.is_available():
+        return torch.backends.cuda.sdp_kernel()
+    return contextlib.nullcontext()
 
 
 def build_action_block_causal_attention_mask(T, H, W, add_tokens=1):
@@ -245,8 +369,30 @@ class ACRoPEAttention(nn.Module):
             k = merge_(k, action_k)
             v = merge_(v, action_v)
 
-        if attn_mask is not None or self.use_sdpa:
-            with torch.backends.cuda.sdp_kernel():
+        # The chunked-flash path only applies to the block-causal attn_mask
+        # shape built by build_action_block_causal_attention_mask (T frames of
+        # N_T = action_tokens + H*W tokens each) with is_causal=False -- that's
+        # the only mask shape this module is ever called with (see
+        # src/models/ac_predictor.py). _AC_USE_XPU_FLASH defaults ON but is a no-op
+        # whenever the inputs are ineligible (non-XPU, dtype, head_dim, dropout).
+        N_T = action_tokens + H * W if (H is not None and W is not None) else None
+        use_chunked_flash = (
+            _AC_USE_XPU_FLASH
+            and attn_mask is not None
+            and not self.is_causal
+            and T is not None
+            and N_T is not None
+            and T * N_T == N
+            # Only chunk when the fused kernel will really run (XPU, bf16/fp16, supported
+            # head_dim, no dropout). Otherwise keep the single masked call exactly as upstream:
+            # CPU/CUDA and ineligible XPU inputs are unchanged by the default-on flag.
+            and _ac_xpu_flash_eligible(q[..., :N_T, :], self.proj_drop_prob)
+        )
+        if use_chunked_flash:
+            x = _ac_chunked_block_causal_sdpa(q, k, v, T=T, N_T=N_T, dropout_p=self.proj_drop_prob)
+            attn = None
+        elif attn_mask is not None or self.use_sdpa:
+            with _sdp_kernel_ctx():
                 x = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
                 )
@@ -370,7 +516,7 @@ class RoPEAttention(nn.Module):
             k = torch.cat([kd, kh, kw], dim=-1)
 
         if attn_mask is not None or self.use_sdpa:
-            with torch.backends.cuda.sdp_kernel():
+            with _sdp_kernel_ctx():
                 x = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
                 )
@@ -417,7 +563,7 @@ class Attention(nn.Module):
         q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
 
         if attn_mask is not None or self.use_sdpa:
-            with torch.backends.cuda.sdp_kernel():
+            with _sdp_kernel_ctx():
                 x = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
                 )
@@ -588,7 +734,7 @@ class CrossAttention(nn.Module):
         k, v = kv[0], kv[1]  # (batch_size, num_heads, seq_len, feature_dim_per_head)
 
         if self.use_sdpa:
-            with torch.backends.cuda.sdp_kernel():
+            with _sdp_kernel_ctx():
                 q = F.scaled_dot_product_attention(q, k, v)
         else:
             xattn = (q @ k.transpose(-2, -1)) * self.scale

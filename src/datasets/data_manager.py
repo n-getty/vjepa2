@@ -34,9 +34,18 @@ def init_data(
     filter_short_videos=False,
     filter_long_videos=int(1e9),
     datasets_weights=None,
+    sampling_temperature=0.5,
+    min_clip_std=None,
     persistent_workers=False,
     deterministic=True,
     log_dir=None,
+    sequence_labels=False,
+    return_sample_path=False,
+    train_frac=1.0,
+    subset_seed=0,
+    ipe=None,
+    total_budget_samples=None,
+    num_epochs=None,
 ):
     if data.lower() == "imagenet":
         from src.datasets.imagenet1k import make_imagenet1k
@@ -83,6 +92,44 @@ def init_data(
             rank=rank,
             deterministic=deterministic,
             log_dir=log_dir,
+            sequence_labels=sequence_labels,
+            return_sample_path=return_sample_path,
+            train_frac=train_frac,
+            subset_seed=subset_seed,
+        )
+
+    elif data.lower() == "webdataset":
+        from src.datasets.webdataset import make_webdataset
+
+        dataset, data_loader, dist_sampler = make_webdataset(
+            data_paths=root_path,
+            batch_size=batch_size,
+            frames_per_clip=clip_len,
+            dataset_fpcs=dataset_fpcs,
+            frame_step=frame_sample_rate,
+            duration=duration,
+            fps=fps,
+            num_clips=num_clips,
+            random_clip_sampling=random_clip_sampling,
+            allow_clip_overlap=allow_clip_overlap,
+            filter_short_videos=filter_short_videos,
+            filter_long_videos=filter_long_videos,
+            shared_transform=shared_transform,
+            transform=transform,
+            datasets_weights=datasets_weights,
+            sampling_temperature=sampling_temperature,
+            collator=collator,
+            num_workers=num_workers,
+            pin_mem=pin_mem,
+            persistent_workers=persistent_workers,
+            world_size=world_size,
+            rank=rank,
+            deterministic=deterministic,
+            log_dir=log_dir,
+            ipe=ipe,
+            total_budget_samples=total_budget_samples,
+            num_epochs=num_epochs,
+            **({} if min_clip_std is None else {"min_clip_std": min_clip_std}),
         )
 
     return (data_loader, dist_sampler)

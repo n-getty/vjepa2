@@ -32,6 +32,7 @@ import torch.nn as nn
 import src.models.vision_transformer as vit
 from src.masks.utils import apply_masks
 from src.models.utils.pos_embs import get_1d_sincos_pos_embed
+from src.utils.checkpoint_loader import load_encoder_state_dict, strip_encoder_prefixes
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -61,16 +62,12 @@ def init_module(
 
     pretrained_dict = checkpoint[enc_ckp_key]
     # --
-    pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
-    pretrained_dict = {k.replace("backbone.", ""): v for k, v in pretrained_dict.items()}
-    for k, v in model.state_dict().items():
-        if k not in pretrained_dict:
-            logger.info(f'key "{k}" could not be found in loaded state dict')
-        elif pretrained_dict[k].shape != v.shape:
-            logger.info(f'key "{k}" is of different shape in model and loaded state dict')
-            pretrained_dict[k] = v
-    msg = model.load_state_dict(pretrained_dict, strict=False)
-    logger.info(f"loaded pretrained model with msg: {msg}")
+    # strip_encoder_prefixes also removes `model.` (ClipAggregation), which an
+    # FT probe checkpoint's `encoder` key carries -- without it nothing matches
+    # and strict=False silently yields a RANDOM encoder. load_encoder_state_dict
+    # raises instead of letting that through.
+    pretrained_dict = strip_encoder_prefixes(pretrained_dict)
+    load_encoder_state_dict(model, pretrained_dict, source=f"{enc_ckp_key}@init_module")
     print(model)
 
     model = ClipAggregation(

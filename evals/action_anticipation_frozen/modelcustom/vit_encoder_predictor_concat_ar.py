@@ -53,8 +53,10 @@ def init_module(
     wrapper_kwargs: dict,
     **kwargs,
 ):
+    from src.utils.checkpoint_loader import load_encoder_state_dict
+
     logger.info(f"Loading pretrained model from {checkpoint}")
-    checkpoint = torch.load(checkpoint, map_location="cpu")
+    checkpoint = torch.load(checkpoint, map_location="cpu", weights_only=False)
 
     # ----------------------------------------------------------------------- #
     # Initialize Encoder
@@ -76,7 +78,10 @@ def init_module(
         elif pretrained_dict[k].shape != v.shape:
             logger.info(f'key "{k}" is of different shape in model and loaded state dict')
             pretrained_dict[k] = v
-    msg = encoder.load_state_dict(pretrained_dict, strict=False)
+    # Raises below 50% key overlap instead of letting strict=False hand back a
+    # randomly initialised encoder that trains and scores normally (memory:
+    # strict-false-load-is-a-silent-wrong-results-class).
+    msg = load_encoder_state_dict(encoder, pretrained_dict, source=f"{enc_ckp_key}@anticipation_encoder")
     logger.info(f"loaded pretrained model with msg: {msg}")
     print(encoder)
 
@@ -114,7 +119,9 @@ def init_module(
                 f'key "{k}" is of different shape in model and loaded state dict: {pretrained_dict[k].shape} vs {v.shape}'
             )
             pretrained_dict[k] = v
-    msg = predictor.load_state_dict(pretrained_dict, strict=False)
+    # Same guard for the predictor: a random predictor would turn the
+    # "anticipation" readout into a readout of noise tokens, with no error.
+    msg = load_encoder_state_dict(predictor, pretrained_dict, source=f"{prd_ckp_key}@anticipation_predictor")
     logger.info(f"loaded pretrained predictor with msg: {msg}")
     print(predictor)
 

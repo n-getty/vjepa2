@@ -31,7 +31,11 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bflo
         optimizers += [torch.optim.AdamW(param_groups)]
         schedulers += [WarmupCosineLRSchedule(optimizers[-1], T_max=int(num_epochs * iterations_per_epoch))]
         wd_schedulers += [CosineWDSchedule(optimizers[-1], T_max=int(num_epochs * iterations_per_epoch))]
-        scalers += [torch.cuda.amp.GradScaler() if use_bfloat16 else None]
+        # bf16 needs no loss scaling; a disabled device-generic GradScaler is a
+        # pass-through (scale=identity, step=optimizer.step, update=no-op), so
+        # it is XPU-safe -- torch.cuda.amp.GradScaler is not. Mirrors
+        # evals/video_classification_frozen/eval.py.
+        scalers += [torch.amp.GradScaler(enabled=False) if use_bfloat16 else None]
     return optimizers, scalers, schedulers, wd_schedulers
 
 
