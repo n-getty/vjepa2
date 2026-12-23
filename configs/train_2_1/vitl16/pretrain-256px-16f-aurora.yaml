@@ -103,7 +103,8 @@ model:
   pred_num_heads: 12
   uniform_power: true
   # false is ~7% faster per step at batch_size 16, but needs
-  # PYTORCH_ALLOC_CONF=expandable_segments:True (the Aurora launcher sets it for DDP).
+  # PYTORCH_ALLOC_CONF=expandable_segments:True (the Aurora launcher sets it for DDP at
+  # 12 ranks per node; at 4 ranks per node it segfaulted, so set true there).
   use_activation_checkpointing: false
   use_mask_tokens: true
   use_rope: true

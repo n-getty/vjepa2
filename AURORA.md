@@ -38,9 +38,11 @@ fresh optimizer, pass `--extra_env VJEPA_ALLOW_COLD_OPTIM=epoch:<resume epoch>`.
 
 With `use_activation_checkpointing: false` under DDP, the default XPU allocator
 fragmented and steps slowed about tenfold after a few dozen iterations (ViT-L, 256px,
-16 frames, batch 16). `PYTORCH_ALLOC_CONF=expandable_segments:True` avoided this, and
-the launcher sets it for DDP pretraining unless you set `PYTORCH_ALLOC_CONF` yourself.
-Larger models may still need checkpointing on.
+16 frames, batch 16). `PYTORCH_ALLOC_CONF=expandable_segments:True` avoided this at 12
+ranks per node, and the launcher sets it there for DDP pretraining unless you set
+`PYTORCH_ALLOC_CONF` yourself. At 4 ranks per node the same setting segfaulted during
+DDP setup, so the launcher leaves it off for other rank counts: keep activation
+checkpointing on for those. Larger models may also need checkpointing on.
 
 ## Debugging
 

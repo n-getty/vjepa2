@@ -143,6 +143,27 @@ def maybe_timestamp_folder(params):
     return params
 
 
+def _wants_expandable_segments(params, tasks_per_node):
+    """True only where expandable_segments was shown to help and not to crash.
+
+    Measured on frameworks/2026.1.0: at 12 ranks/node (1 and 2 nodes) it fixes the
+    step-time collapse with activation checkpointing off. At 4 ranks/node DDP setup
+    segfaulted with it (rank 0 broadcast) and ran without it.
+    """
+    if params.get("app") != "vjepa_2_1" or "eval_name" in params:
+        return False
+    if params.get("model", {}).get("use_activation_checkpointing", False):
+        return False
+    if int(tasks_per_node) != 12:
+        logger.warning(
+            "use_activation_checkpointing=false at %s ranks/node: not setting expandable_segments "
+            "(crashes below 12). Device memory may fill and steps slow down; consider checkpointing.",
+            tasks_per_node,
+        )
+        return False
+    return True
+
+
 def build_pbs_script(folder, job_name, account, partition, walltime_minutes,
                      nodes, tasks_per_node, cpus_per_task, filesystems, master_port,
                      params_path, code_folder, stage_data, dataset_paths, extra_env,
@@ -197,7 +218,7 @@ def build_pbs_script(folder, job_name, account, partition, walltime_minutes,
     if alloc_expandable:
         # Without this the XPU caching allocator fragments with activation checkpointing
         # off (ViT-L, bs=16: steps went from 3.5 s to 14-73 s). Set after extra_env so a
-        # caller's PYTORCH_ALLOC_CONF wins. Only measured for DDP.
+        # caller's PYTORCH_ALLOC_CONF wins. See _wants_expandable_segments for the limits.
         aurora_env.append(
             'if [[ "${VJEPA_DIST_STRATEGY:-ddp}" == "ddp" ]]; then '
             'export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}"; fi'
@@ -331,7 +352,7 @@ def submit(args):
         params_path=params_path, code_folder=code_folder,
         stage_data=args.stage_data, dataset_paths=dataset_paths,
         extra_env=args.extra_env, venv=args.venv,
-        alloc_expandable=params.get("app") == "vjepa_2_1" and "eval_name" not in params,
+        alloc_expandable=_wants_expandable_segments(params, tasks_per_node),
     )
 
     pbs_path = os.path.join(folder, "_submit.pbs")
