@@ -58,3 +58,24 @@ Without it, a run can look hung: steps go from seconds to tens of seconds.
 
 Core dumps are off by default. Submit with `VJEPA_CORE_LIMIT=unlimited` in your
 environment to enable them.
+
+## Your own domain repo
+
+Keep configs, job scripts, evals and results in your own repository, and use this one
+as a dependency rather than copying or forking it.
+
+```bash
+git clone --branch <release tag> https://github.com/n-getty/vjepa2 ~/vjepa2
+cd ~/my-domain-repo
+PYTHONPATH=~/vjepa2 python -m app.main_dist_aurora --fname configs/my_run.yaml --account <PBS_PROJECT>
+```
+
+- Name your packages anything except `app`, `src` or `evals` (for example `lab_apps`, `lab_evals`).
+- A dotted name in a config is a full package path: `app: lab_apps.my_method` runs
+  `lab_apps.my_method.train.main`, and `eval_name: lab_evals.my_probe` runs
+  `lab_evals.my_probe.eval.main`. Names without a dot refer to the framework.
+- The launcher copies your repository and the framework's three packages into the run
+  folder, so a queued job keeps the code it was submitted with.
+- The `expandable_segments` default above applies to `app: vjepa_2_1` only. If your app
+  wraps that trainer with checkpointing off, pass
+  `--extra_env PYTORCH_ALLOC_CONF=expandable_segments:True`.

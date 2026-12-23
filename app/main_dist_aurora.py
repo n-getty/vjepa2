@@ -123,13 +123,40 @@ parser.add_argument("--params_path", type=str, default=None,
 # Login-node: build PBS script and submit
 # ----------------------------------------------------------------------------
 
+FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
+FRAMEWORK_PACKAGES = ("app", "src", "evals")
+
+
+def _is_framework_dir(path):
+    return Path(path).resolve() == FRAMEWORK_ROOT
+
+
+def _git_head(path):
+    try:
+        cmd = ["git", "-C", path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"]
+        commit, branch = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).split()
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return "unknown\n"
+    return f"branch: {branch}\ncommit: {commit}\n"
+
+
 def copy_code_folder(code_folder):
     ignore_patterns = ["__pycache__", ".vscode", ".git", "core", ".runtime_configs",
                        "checkpoints", "head_phases", ".claude"]
     if os.path.exists(code_folder):
         logger.info(f"Removing existing code folder: {code_folder}")
         shutil.rmtree(code_folder)
-    shutil.copytree(".", code_folder, ignore=shutil.ignore_patterns(*ignore_patterns))
+    ignore = shutil.ignore_patterns(*ignore_patterns)
+    if _is_framework_dir("."):
+        shutil.copytree(".", code_folder, ignore=ignore)
+        return
+    # Launched from a domain repo: snapshot the framework packages, then the domain repo beside them.
+    clashes = [name for name in FRAMEWORK_PACKAGES if os.path.exists(name)]
+    if clashes:
+        raise RuntimeError(f"Domain repo has top-level {clashes}, which would hide the framework's. Rename them.")
+    shutil.copytree(".", code_folder, ignore=ignore)
+    for name in FRAMEWORK_PACKAGES:
+        shutil.copytree(FRAMEWORK_ROOT / name, os.path.join(code_folder, name), ignore=ignore)
 
 
 def maybe_timestamp_folder(params):
@@ -328,6 +355,8 @@ def submit(args):
     code_folder = os.path.join(folder, "code")
     if args.no_copy_code:
         code_folder = os.getcwd()
+        if not _is_framework_dir(code_folder):
+            args.extra_env = [f"PYTHONPATH={FRAMEWORK_ROOT}:${{PYTHONPATH:-}}"] + list(args.extra_env)
     else:
         copy_code_folder(code_folder)
 
@@ -337,6 +366,8 @@ def submit(args):
 
     with open(os.path.join(folder, "git-info.txt"), "w") as f:
         f.write(git_information())
+        if not _is_framework_dir(os.getcwd()):
+            f.write("\ndomain repo\n" + _git_head(os.getcwd()))
 
     dataset_paths = params  # parsed config: build_pbs_script stages data + img_data
 

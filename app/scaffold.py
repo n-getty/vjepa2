@@ -14,4 +14,6 @@ logger = logging.getLogger()
 def main(app, args, resume_preempt=False):
 
     logger.info(f"Running pre-training of app: {app}")
-    return importlib.import_module(f"app.{app}.train").main(args=args, resume_preempt=resume_preempt)
+    # A dotted name is a full package path, for apps that live in a domain repo outside this one.
+    import_path = f"{app}.train" if "." in app else f"app.{app}.train"
+    return importlib.import_module(import_path).main(args=args, resume_preempt=resume_preempt)
