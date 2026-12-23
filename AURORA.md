@@ -44,6 +44,16 @@ ranks per node, and the launcher sets it there for DDP pretraining unless you se
 DDP setup, so the launcher leaves it off for other rank counts: keep activation
 checkpointing on for those. Larger models may also need checkpointing on.
 
+The launcher is what sets it. If you write your own job script and call the trainer
+with `--train_mode`, export it yourself before `mpiexec` (12 ranks per node, DDP,
+checkpointing off):
+
+```bash
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+```
+
+Without it, a run can look hung: steps go from seconds to tens of seconds.
+
 ## Debugging
 
 Core dumps are off by default. Submit with `VJEPA_CORE_LIMIT=unlimited` in your
