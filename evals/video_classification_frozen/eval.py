@@ -31,7 +31,7 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from evals.video_classification_frozen.models import init_module
+from evals.video_classification_frozen.models import encoder_block_list, init_module
 from evals.video_classification_frozen.utils import make_transforms
 from src.datasets.backbone_feature_cache import make_backbone_feature_cache, read_cache_pooled
 from src.datasets.data_manager import init_data
@@ -43,14 +43,17 @@ from src.utils.checkpoint_loader import (
 )
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
+from src.utils.probe_seed import probe_seed
 
 logging.basicConfig()
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-_GLOBAL_SEED = int(os.environ.get("VJEPA_PROBE_SEED", "0"))
+_GLOBAL_SEED = probe_seed()
 np.random.seed(_GLOBAL_SEED)
 torch.manual_seed(_GLOBAL_SEED)
+logger.warning("PROBE SEED = %d (VJEPA_PROBE_SEED=%s)",
+               _GLOBAL_SEED, os.environ.get("VJEPA_PROBE_SEED", "<unset, default 0>"))
 torch.backends.cudnn.benchmark = True
 
 pp = pprint.PrettyPrinter(indent=4)
@@ -417,6 +420,7 @@ def main(args_eval, resume_preempt=False):
     # unchanged. >1 cuts grad all-reduces ~accum_steps x but multiplies effective
     # batch -> scale head LRs accordingly in the config.
     accum_steps = int(args_opt.get("accum_steps", 1))
+    grad_clip = float(args_opt.get("grad_clip", 0.0))
     # -- PARTIAL ENCODER UNFREEZE (additive, OFF by default). When >0, the last N
     # encoder blocks are fine-tuned end-to-end with the head. Requires the LIVE
     # path (cache has no graph). encoder_lr* set the (low) LR for the encoder
@@ -448,6 +452,7 @@ def main(args_eval, resume_preempt=False):
     #      (guards against Aurora oneCCL world=48 rank 1..11 DDP reduction drift).
     per_head_best_ckpt = bool(args_eval.get("per_head_best_ckpt", False))
     select_by_map = bool(args_eval.get("select_by_map", False))
+    select_by_acc = bool(args_eval.get("select_by_acc", False))
     exclude_1d_wd = bool(args_opt.get("exclude_1d_wd", False))
     head_param_bcast = bool(
         args_opt.get("head_param_bcast", os.environ.get("VJEPA_PROBE_HEAD_PARAM_BCAST", "0") == "1")
@@ -822,6 +827,16 @@ def main(args_eval, resume_preempt=False):
         encoder_sched=encoder_sched,
         exclude_1d_wd=exclude_1d_wd,
     )
+    # Parsed by scaling/v3/eval/log_assert.py: the launcher checks gb / warmup / LRs from the LOG.
+    logger.warning(
+        "PROBE GB = %s (batch_size=%s x world_size=%d)",
+        (batch_size or 0) * world_size, batch_size, world_size,
+    )
+    logger.warning(
+        "PROBE WARMUP STEPS = %s (ipe=%d)",
+        [int((k.get("warmup") or 0) * ipe) for k in opt_kwargs], ipe,
+    )
+    logger.warning("PROBE HEAD LRS = %s", [k.get("ref_lr") for k in opt_kwargs])
 
     # -- load training checkpoint
     # Best-checkpoint bookkeeping (rank 0 only writes; all ranks track to keep
@@ -834,9 +849,13 @@ def main(args_eval, resume_preempt=False):
     best_f1_path = os.path.join(folder, "best_val_f1.pt")
     best_per_head_path = os.path.join(folder, "best_per_head.pt")
     import copy as _copy_ph
+    def _cpu_state_dict(sd):
+        return {k: (v.detach().cpu().clone() if torch.is_tensor(v) else _copy_ph.deepcopy(v)) for k, v in sd.items()}
     per_head_best_vals = [float("-inf")] * len(classifiers)
     per_head_best_epochs = [0] * len(classifiers)
-    per_head_best_sds = [_copy_ph.deepcopy(unwrap_module(c).state_dict()) for c in classifiers]
+    # Keep per-head best snapshots in host RAM (CPU), never XPU HBM —
+    # deepcopy on XPU tensors duplicates multi-GB 6656-d hier heads in VRAM and OOMs.
+    per_head_best_sds = [_cpu_state_dict(unwrap_module(c).state_dict()) for c in classifiers]
 
     start_epoch = 0
     # Pick best of {latest.pt, best.pt} by epoch field on resume.
@@ -848,7 +867,14 @@ def main(args_eval, resume_preempt=False):
         except Exception:
             return -1
     resume_path = latest_path
-    if resume_checkpoint and write_status_json and not (per_head_best_ckpt or select_by_map) and os.path.exists(best_path):
+    # When val_only=True, prefer best_per_head.pt -> best.pt -> latest.pt so held-out test
+    # evaluation always scores the validation-selected head weights rather than the final epoch!
+    if val_only:
+        for _cand in (best_per_head_path, best_path, best_f1_path, best_acc_path, latest_path):
+            if os.path.exists(_cand) and os.path.getsize(_cand) > 0:
+                resume_path = _cand
+                break
+    elif resume_checkpoint and write_status_json and not (per_head_best_ckpt or select_by_map) and os.path.exists(best_path):
         best_ep = _epoch_of(best_path)
         latest_ep = _epoch_of(latest_path)
         if best_ep > latest_ep:
@@ -859,13 +885,13 @@ def main(args_eval, resume_preempt=False):
         # mutate classifiers (head N raises after heads 0..N-1 loaded). On
         # failure we restore so the fresh-start path keeps clean weights.
         import copy as _copy
-        _pre_clf = [_copy.deepcopy(c.state_dict()) for c in classifiers]
+        _pre_clf = [_cpu_state_dict(c.state_dict()) for c in classifiers]
         _pre_opt = [_copy.deepcopy(o.state_dict()) for o in optimizer]
         _pre_scaler = [_copy.deepcopy(s.state_dict()) if s is not None else None for s in (scaler or [])]
         # Only hand the encoder to the loader for fine-tune runs (frozen runs never
         # persist an "encoder" key, and reloading a frozen encoder is a no-op anyway).
         _resume_enc = (encoder_ddp.module if encoder_ddp is not None else encoder) if encoder_finetune else None
-        _pre_enc = _copy.deepcopy(unwrap_module(_resume_enc).state_dict()) if _resume_enc is not None else None
+        _pre_enc = _cpu_state_dict(unwrap_module(_resume_enc).state_dict()) if _resume_enc is not None else None
         try:
             classifiers, optimizer, scaler, start_epoch, ckpt_bests = load_checkpoint(
                 device=device,
@@ -1025,6 +1051,7 @@ def main(args_eval, resume_preempt=False):
                 sub_epoch_save_fn=(lambda: save_checkpoint(epoch)) if save_every_iters else None,
                 save_every_iters=save_every_iters,
                 head_param_bcast=head_param_bcast,
+                grad_clip=grad_clip,
             )
 
         val_out = run_one_epoch(
@@ -1124,14 +1151,19 @@ def main(args_eval, resume_preempt=False):
                 else:
                     vm["mAP"] = vm["macro_f1"]
                 val_metrics_per_head.append(vm)
-                head_sel = vm["mAP"] if select_by_map else vm["macro_f1"]
+                if select_by_map:
+                    head_sel = vm["mAP"]
+                elif select_by_acc:
+                    head_sel = vm["accuracy"]
+                else:
+                    head_sel = vm["macro_f1"]
                 if head_sel > best_head_score:
                     best_head_score = head_sel
                     best_head = hi
-                if (per_head_best_ckpt or select_by_map) and (100.0 * head_sel > per_head_best_vals[hi]):
+                if (per_head_best_ckpt or select_by_map or select_by_acc) and (100.0 * head_sel > per_head_best_vals[hi]):
                     per_head_best_vals[hi] = 100.0 * head_sel
                     per_head_best_epochs[hi] = epoch + 1
-                    per_head_best_sds[hi] = _copy_ph.deepcopy(unwrap_module(classifiers[hi]).state_dict())
+                    per_head_best_sds[hi] = _cpu_state_dict(unwrap_module(classifiers[hi]).state_dict())
                     any_per_head_improved = True
 
             val_metrics = val_metrics_per_head[best_head]
@@ -1154,13 +1186,13 @@ def main(args_eval, resume_preempt=False):
                     train_per_head_preds_all[best_head], train_labels_all, num_classes
                 )
 
-            if (per_head_best_ckpt or select_by_map) and any_per_head_improved:
+            if (per_head_best_ckpt or select_by_map or select_by_acc) and any_per_head_improved:
                 ph_dict = {
                     "classifiers": per_head_best_sds,
                     "epoch": max(per_head_best_epochs),
                     "per_head_best_epochs": list(per_head_best_epochs),
                     "per_head_best_vals": list(per_head_best_vals),
-                    "selection_metric": "val_mAP" if select_by_map else "val_macro_f1",
+                    "selection_metric": "val_mAP" if select_by_map else ("val_acc" if select_by_acc else "val_macro_f1"),
                 }
                 _atomic_torch_save(ph_dict, best_per_head_path)
                 logger.info(
@@ -1170,7 +1202,9 @@ def main(args_eval, resume_preempt=False):
 
             # Update best trackers using the FRESH val_metrics.
             cur_val_acc = 100.0 * val_metrics["accuracy"]   # match CSV %-scale
-            cur_val_f1 = 100.0 * (val_metrics["mAP"] if select_by_map else val_metrics["macro_f1"])
+            cur_val_f1 = 100.0 * (
+                val_metrics["mAP"] if select_by_map else (val_metrics["accuracy"] if select_by_acc else val_metrics["macro_f1"])
+            )
             improved_f1 = cur_val_f1 > best_val_f1
             if cur_val_acc > best_val_acc:
                 best_val_acc = cur_val_acc
@@ -1322,6 +1356,7 @@ def run_one_epoch(
     encoder_finetune=False,
     head_param_bcast=False,
     collect_probs=False,
+    grad_clip=0.0,
 ):
 
     for c in classifiers:
@@ -1332,11 +1367,20 @@ def run_one_epoch(
     # fine-tuning the encoder stays in eval() (set at build time) -- unchanged.
     if encoder_finetune:
         enc_mod = encoder_ddp.module if encoder_ddp is not None else encoder
-        _vit = getattr(enc_mod, "model", enc_mod)
-        _blocks = getattr(_vit, "blocks", [])
+        _blocks, _owner = encoder_block_list(enc_mod)
         for blk in _blocks:
             if any(p.requires_grad for p in blk.parameters()):
                 blk.train(mode=training)
+        _norms_block = getattr(_owner, "norms_block", None)
+        if _norms_block is not None and len(_norms_block) > 0:
+            if any(p.requires_grad for p in _norms_block[-1].parameters()):
+                _norms_block[-1].train(mode=training)
+        else:
+            for _na in ("norm", "fc_norm", "layernorm", "post_layernorm"):
+                _nm = getattr(_owner, _na, None)
+                if _nm is not None and isinstance(_nm, torch.nn.Module) and any(p.requires_grad for p in _nm.parameters()):
+                    _nm.train(mode=training)
+                    break
 
     use_smoothing = sequence_labels and loss_smoothing_weight > 0.0
 
@@ -1453,6 +1497,7 @@ def run_one_epoch(
 
         maybe_sync(device, timed_iteration and profile_cuda_sync)
         loss_start_time = time.perf_counter()
+        head_raw_outputs = outputs
         # Compute loss. For sequence labels the head returns logits of shape
         # [B, T, C] and `labels` is shaped [B, T]; flatten both before CE.
         if sequence_labels:
@@ -1580,18 +1625,27 @@ def run_one_epoch(
         if training:
             maybe_sync(device, timed_iteration and profile_cuda_sync)
             backward_start_time = time.perf_counter()
-            # Sum EVERY head's (per-stage-summed) loss into ONE scalar and call
-            # backward ONCE. Heads have disjoint params, so d(sum)/d(head_i) ==
-            # d(head_i_loss)/d(head_i) — numerically identical to N separate
-            # backwards, but the single-DDP wrapper reduces all heads' grads in
-            # one bucketed all-reduce instead of N serialized ones (the 97%
-            # backward cost). MS-TCN per-stage losses are summed first (shared
-            # subgraph -> one backward, as the old comment noted).
-            total_loss = sum(sum(li) for li in losses)
-            # Grad accumulation: scale so accumulated grads average over the
-            # window, and only sync/step on the boundary. no_sync() on the
-            # non-boundary microbatches skips DDP's all-reduce entirely ->
-            # ~accum_steps x fewer reduces. accum_steps=1 (default) = no change.
+            # Sum EVERY head's loss into ONE scalar, guarding against hot-edge
+            # head overflow (`lr = 0.025` on `tiny`) so a single exploding head
+            # in `_MultiHeadModule` cannot poison DDP static_graph or other heads!
+            # NOTE: above (`with torch.no_grad():`), `outputs` was overwritten
+            # with softmax probs, so we use `head_raw_outputs` saved right after
+            # the forward pass when constructing a 0-grad graph touch.
+            safe_head_losses = []
+            for _hi, _li in enumerate(losses):
+                _hsum = sum(_li)
+                _is_fin = torch.isfinite(_hsum)
+                if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    _fin_flag = _is_fin.to(dtype=torch.int32)
+                    torch.distributed.all_reduce(_fin_flag, op=torch.distributed.ReduceOp.MIN)
+                    _all_fin = bool(_fin_flag.item() == 1)
+                else:
+                    _all_fin = bool(_is_fin.item())
+                if _all_fin:
+                    safe_head_losses.append(_hsum)
+                else:
+                    safe_head_losses.append(sum(torch.nan_to_num(o, nan=0.0, posinf=0.0, neginf=0.0).sum() * 0.0 for o in head_raw_outputs[_hi]))
+            total_loss = sum(safe_head_losses)
             is_boundary = ((itr + 1) % accum_steps == 0) or (itr + 1 == len(data_loader))
             if accum_steps > 1:
                 total_loss = total_loss / accum_steps
@@ -1606,21 +1660,43 @@ def run_one_epoch(
                 else:
                     total_loss.backward()
             if is_boundary:
-                if use_bfloat16:
-                    [s.step(o) for s, o in zip(scaler, optimizer)]
-                    [s.update() for s in scaler]
-                else:
-                    [o.step() for o in optimizer]
-                [o.zero_grad() for o in optimizer]
+                for _ci, (_c, _o) in enumerate(zip(classifiers, optimizer)):
+                    _params = list(unwrap_module(_c).parameters())
+                    _has_grad = any(p.grad is not None for p in _params)
+                    _local_ok = _has_grad and all(
+                        torch.isfinite(p.grad).all() for p in _params if p.grad is not None
+                    )
+                    if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                        _gflag = torch.tensor([1 if _local_ok else 0], dtype=torch.int32, device=device)
+                        torch.distributed.all_reduce(_gflag, op=torch.distributed.ReduceOp.MIN)
+                        _grad_ok = bool(_gflag.item() == 1)
+                    else:
+                        _grad_ok = bool(_local_ok)
+                    if not _grad_ok:
+                        _o.zero_grad()
+                        continue
+                    if use_bfloat16:
+                        scaler[_ci].unscale_(_o)
+                        if grad_clip > 0.0:
+                            torch.nn.utils.clip_grad_norm_(_params, grad_clip)
+                        scaler[_ci].step(_o)
+                        scaler[_ci].update()
+                    else:
+                        if grad_clip > 0.0:
+                            torch.nn.utils.clip_grad_norm_(_params, grad_clip)
+                        _o.step()
+                    _o.zero_grad()
                 if (
                     head_param_bcast
                     and torch.distributed.is_available()
                     and torch.distributed.is_initialized()
                     and torch.distributed.get_world_size() > 1
                 ):
+                    if hasattr(torch, "xpu") and device.type == "xpu":
+                        torch.xpu.synchronize()
                     for _c in classifiers:
                         for _p in unwrap_module(_c).parameters():
-                            torch.distributed.broadcast(_p.data, src=0)
+                            torch.distributed.broadcast(_p.data.contiguous(), src=0)
             maybe_sync(device, timed_iteration and profile_cuda_sync)
             backward_time = time.perf_counter() - backward_start_time
 
@@ -1716,14 +1792,16 @@ def run_one_epoch(
         _agg_loss = np.array(
             [float(AllReduce.apply(torch.tensor(v, device=device))) for v in _agg_loss]
         )
+    _best_top1 = float(np.nanmax(_agg_top1)) if (_agg_top1.size and not np.all(np.isnan(_agg_top1))) else float("nan")
+    _best_loss = float(np.nanmin(_agg_loss)) if (_agg_loss.size and not np.all(np.isnan(_agg_loss))) else float("nan")
     if collect_probs and not training:
         per_head_probs = [
             np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 0), dtype=np.float32)
             for chunks in probs_chunks
         ]
         row_ids_np = np.concatenate(row_id_chunks) if row_id_chunks else np.zeros(0, dtype=np.int64)
-        return _agg_top1.max(), _agg_loss.max(), per_head_preds, labels_np, per_head_probs, row_ids_np
-    return _agg_top1.max(), _agg_loss.max(), per_head_preds, labels_np
+        return _best_top1, _best_loss, per_head_preds, labels_np, per_head_probs, row_ids_np
+    return _best_top1, _best_loss, per_head_preds, labels_np
 
 
 def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False, encoder=None):
@@ -2160,17 +2238,46 @@ def init_opt(
                 }
             ]
         if encoder_params is not None and ci == 0:
-            param_groups.append(
-                {
-                    "params": encoder_params,
-                    "mc_warmup_steps": int(encoder_sched["warmup"] * iterations_per_epoch),
-                    "mc_start_lr": encoder_sched["start_lr"],
-                    "mc_ref_lr": encoder_sched["ref_lr"],
-                    "mc_final_lr": encoder_sched["final_lr"],
-                    "mc_ref_wd": encoder_sched["ref_wd"],
-                    "mc_final_wd": encoder_sched["final_wd"],
-                }
-            )
+            if exclude_1d_wd:
+                enc_decay = [p for p in encoder_params if p.ndim >= 2]
+                enc_nodecay = [p for p in encoder_params if p.ndim < 2]
+                if enc_decay:
+                    param_groups.append(
+                        {
+                            "params": enc_decay,
+                            "mc_warmup_steps": int(encoder_sched["warmup"] * iterations_per_epoch),
+                            "mc_start_lr": encoder_sched["start_lr"],
+                            "mc_ref_lr": encoder_sched["ref_lr"],
+                            "mc_final_lr": encoder_sched["final_lr"],
+                            "mc_ref_wd": encoder_sched["ref_wd"],
+                            "mc_final_wd": encoder_sched["final_wd"],
+                        }
+                    )
+                if enc_nodecay:
+                    param_groups.append(
+                        {
+                            "params": enc_nodecay,
+                            "mc_warmup_steps": int(encoder_sched["warmup"] * iterations_per_epoch),
+                            "mc_start_lr": encoder_sched["start_lr"],
+                            "mc_ref_lr": encoder_sched["ref_lr"],
+                            "mc_final_lr": encoder_sched["final_lr"],
+                            "mc_ref_wd": 0.0,
+                            "mc_final_wd": 0.0,
+                            "weight_decay": 0.0,
+                        }
+                    )
+            else:
+                param_groups.append(
+                    {
+                        "params": encoder_params,
+                        "mc_warmup_steps": int(encoder_sched["warmup"] * iterations_per_epoch),
+                        "mc_start_lr": encoder_sched["start_lr"],
+                        "mc_ref_lr": encoder_sched["ref_lr"],
+                        "mc_final_lr": encoder_sched["final_lr"],
+                        "mc_ref_wd": encoder_sched["ref_wd"],
+                        "mc_final_wd": encoder_sched["final_wd"],
+                    }
+                )
             logger.info(
                 "init_opt: added encoder param group (fine-tune) ref_lr=%.2e wd=%.2e",
                 encoder_sched["ref_lr"], encoder_sched["ref_wd"],

@@ -33,14 +33,17 @@ from src.models.utils.modules import Block, CrossAttentionBlock
 from src.utils.checkpoint_loader import robust_checkpoint_loader
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
+from src.utils.probe_seed import probe_seed
 
 logging.basicConfig()
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-_GLOBAL_SEED = 0
+_GLOBAL_SEED = probe_seed()
 np.random.seed(_GLOBAL_SEED)
 torch.manual_seed(_GLOBAL_SEED)
+logger.warning("PROBE SEED = %d (VJEPA_PROBE_SEED=%s)",
+               _GLOBAL_SEED, os.environ.get("VJEPA_PROBE_SEED", "<unset, default 0>"))
 torch.backends.cudnn.benchmark = True
 
 pp = pprint.PrettyPrinter(indent=4)

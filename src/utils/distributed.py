@@ -52,6 +52,13 @@ def _get_pmi_env(kind):
     return None
 
 
+def clamp_encoder_bucket_mb(bucket_mb, grad_bytes):
+    """DDP's post-step-1 bucket rebuild raises "Empty bucket specified" on XPU/xccl when the cap is large relative
+    to the gradient bytes (vit_tiny, 22.1 MB: caps 1-10 train, 11/12/16/25/100 abort; vit_base at 25 is fine).
+    Keep the cap <= 0.4x gradient size, floor 1 MB; models >= vit_small are unchanged at the 25 MB default."""
+    return min(int(bucket_mb), max(1, int(0.4 * grad_bytes / 2**20)))
+
+
 def is_dist_initialized():
     return dist.is_available() and dist.is_initialized() and (dist.get_world_size() > 1)
 

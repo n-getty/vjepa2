@@ -40,6 +40,9 @@ def init_data(
     transform=None,
     camera_frame=False,
     tubelet_size=2,
+    shuffle=True,
+    action_embed_dim=7,
+    **_ignored,
 ):
     dataset = DROIDVideoDataset(
         data_path=data_path,
@@ -49,10 +52,11 @@ def init_data(
         camera_views=camera_views,
         frameskip=tubelet_size,
         camera_frame=camera_frame,
+        action_embed_dim=action_embed_dim,
     )
 
     dist_sampler = torch.utils.data.distributed.DistributedSampler(
-        dataset, num_replicas=world_size, rank=rank, shuffle=True
+        dataset, num_replicas=world_size, rank=rank, shuffle=shuffle
     )
 
     data_loader = torch.utils.data.DataLoader(
@@ -96,6 +100,8 @@ class DROIDVideoDataset(torch.utils.data.Dataset):
         fps=5,
         transform=None,
         camera_frame=False,
+        action_embed_dim=7,
+        decord_num_threads=2,
     ):
         self.data_path = data_path
         self.frames_per_clip = frames_per_clip
@@ -103,6 +109,8 @@ class DROIDVideoDataset(torch.utils.data.Dataset):
         self.fps = fps
         self.transform = transform
         self.camera_frame = camera_frame
+        self.action_embed_dim = int(action_embed_dim)
+        self.decord_num_threads = int(decord_num_threads)
         if VideoReader is None:
             raise ImportError('Unable to import "decord" which is required to read videos.')
 
@@ -183,22 +191,37 @@ class DROIDVideoDataset(torch.utils.data.Dataset):
 
         # -- load trajectory info
         tpath = os.path.join(path, self.h5_name)
-        trajectory = h5py.File(tpath)
+        with h5py.File(tpath, "r") as trajectory:
+            # -- randomly sample a camera view
+            camera_view = self.camera_views[torch.randint(0, len(self.camera_views), (1,))]
+            mp4_name = metadata[camera_view].split("recordings/MP4/")[-1]
+            camera_name = mp4_name.split(".")[0]
+            extrinsics = np.array(trajectory["observation"]["camera_extrinsics"][f"{camera_name}_left"])
+            robot_state = trajectory["observation"]["robot_state"]
+            use_canonical_16 = self.action_embed_dim == 16 and "canonical_state_16" in robot_state
+            if use_canonical_16:
+                states_full = np.array(robot_state["canonical_state_16"])  # [T, 16]
+                actions_16_full = (
+                    np.array(robot_state["canonical_action_16"])
+                    if "canonical_action_16" in robot_state
+                    else None
+                )
+            elif self.action_embed_dim == 16:
+                raise KeyError(
+                    f"action_embed_dim=16 requested but 'canonical_state_16' missing in {tpath}"
+                )
+            else:
+                states_full = np.concatenate(
+                    [
+                        np.array(robot_state["cartesian_position"]),
+                        np.array(robot_state["gripper_position"])[:, None],
+                    ],
+                    axis=1,
+                )  # [T, 7]
+                actions_16_full = None
 
-        # -- randomly sample a camera view
-        camera_view = self.camera_views[torch.randint(0, len(self.camera_views), (1,))]
-        mp4_name = metadata[camera_view].split("recordings/MP4/")[-1]
-        camera_name = mp4_name.split(".")[0]
-        extrinsics = trajectory["observation"]["camera_extrinsics"][f"{camera_name}_left"]
-        states = np.concatenate(
-            [
-                np.array(trajectory["observation"]["robot_state"]["cartesian_position"]),
-                np.array(trajectory["observation"]["robot_state"]["gripper_position"])[:, None],
-            ],
-            axis=1,
-        )  # [T, 7]
         vpath = os.path.join(path, "recordings/MP4", mp4_name)
-        vr = VideoReader(vpath, num_threads=-1, ctx=cpu(0))
+        vr = VideoReader(vpath, num_threads=self.decord_num_threads, ctx=cpu(0))
         # --
         vfps = vr.get_avg_fps()
         fpc = self.frames_per_clip
@@ -211,15 +234,32 @@ class DROIDVideoDataset(torch.utils.data.Dataset):
             raise Exception(f"Video is too short {vpath=}, {nframes=}, {vlen=}")
 
         # sample a random window of nframes
-        ef = np.random.randint(nframes, vlen)
+        ef = np.random.randint(nframes, vlen) if vlen > nframes else vlen
         sf = ef - nframes
         indices = np.arange(sf, sf + nframes, fstp).astype(np.int64)
         # --
-        states = states[indices, :][:: self.frameskip]
-        extrinsics = extrinsics[indices, :][:: self.frameskip]
-        if self.camera_frame:
-            states = self.transform_frame(states, extrinsics)
-        actions = self.poses_to_diffs(states)
+        sampled_indices = indices[:: self.frameskip]
+        states = states_full[sampled_indices, :]
+        extrinsics = extrinsics[sampled_indices, :]
+        if use_canonical_16:
+            if actions_16_full is not None and len(sampled_indices) >= 2:
+                # Accumulate per-step canonical_action_16 over each [t_k, t_{k+1}) interval
+                # so subsampled clips preserve the relstate_v2 delta scale.
+                step_actions = []
+                for i in range(len(sampled_indices) - 1):
+                    i0, i1 = int(sampled_indices[i]), int(sampled_indices[i + 1])
+                    i1_clamped = min(i1, actions_16_full.shape[0])
+                    if i0 < i1_clamped:
+                        step_actions.append(actions_16_full[i0:i1_clamped].sum(axis=0))
+                    else:
+                        step_actions.append(states[i + 1] - states[i])
+                actions = np.stack(step_actions, axis=0)
+            else:
+                actions = states[1:] - states[:-1]
+        else:
+            if self.camera_frame:
+                states = self.transform_frame(states, extrinsics)
+            actions = self.poses_to_diffs(states)
         # --
         vr.seek(0)  # go to start of video before sampling frames
         buffer = vr.get_batch(indices).asnumpy()

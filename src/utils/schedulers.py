@@ -63,7 +63,7 @@ class WarmupCosineSchedule(object):
             )
 
         for group in self.optimizer.param_groups:
-            group["lr"] = new_lr
+            group["lr"] = new_lr * group.get("lr_mult", 1.0)
 
         return new_lr
 
@@ -89,7 +89,7 @@ class CosineWDSchedule(object):
 
         for group in self.optimizer.param_groups:
             if ("WD_exclude" not in group) or not group["WD_exclude"]:
-                group["weight_decay"] = new_wd
+                group["weight_decay"] = new_wd * group.get("wd_mult", 1.0)
         return new_wd
 
 
@@ -107,6 +107,6 @@ class LinearDecaySchedule(object):
         progress = float(self._step) / float(max(1, self.T_max))
         new_lr = self.ref_lr + progress * (self.final_lr - self.ref_lr)
         for group in self.optimizer.param_groups:
-            group["lr"] = new_lr
+            group["lr"] = new_lr * group.get("lr_mult", 1.0)
 
         return new_lr

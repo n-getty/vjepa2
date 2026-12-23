@@ -121,6 +121,7 @@ def test_legacy_row_still_written_in_header_order():
         "loss_pred_val", "loss_context_val", "lambda_value_step_val", "l0_free_mib", "l0_ext_mib",
         "barrier_ms", "host_avail_mib", "rss_mib", "gap_ms", "log_io_ms",
         "phase_fwd_context_encoder", "phase_fwd_context_predictor", "loginfo_ms",
+        "*_extra_csv_vals",  # sample-schedule and health columns, appended after the legacy ones
     ]
 
 

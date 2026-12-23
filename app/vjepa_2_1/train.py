@@ -17,7 +17,9 @@ except Exception:
 
 import copy
 import gc
+import itertools
 import random
+import sys
 import time
 
 import numpy as np
@@ -42,9 +44,14 @@ from src.datasets.data_manager import init_data
 from src.datasets.loader_options import resolve_shuffle_buffer
 from src.masks.multiseq_multiblock3d import MaskCollator
 from src.masks.utils import apply_masks
+from src.utils import health as hlth
+from src.utils import sample_resume as sr
 from src.utils.aurora_metrics import ExtMetricsLogger
-from src.utils.distributed import init_distributed
+from src.utils.distributed import clamp_encoder_bucket_mb, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, PhaseTimer, get_logger, gpu_timer
+from src.utils.mup import MupConfig, mup_init_
+from src.utils.sample_schedule import ScheduleConfig, replace_cfg
+from src.utils.sample_schedule import state as sched_state
 from src.utils.step_guard import StepEnd, StepGuard, StepGuardAbort
 from torch.nn.parallel import DistributedDataParallel
 
@@ -368,6 +375,13 @@ def main(args, resume_preempt=False):
     predict_all = cfgs_loss.get("predict_all", True)
     weight_distance_loss = cfgs_loss.get("weight_distance_loss", False)
     offset_context_loss = cfgs_loss.get("offset_context_loss", False)
+    _sadl_reg_cfg = cfgs_loss.get("sadl_reg") or {}
+    sadl_reg_enabled = bool(_sadl_reg_cfg.get("enabled", False))
+    sadl_reg_type = str(_sadl_reg_cfg.get("type", "sigreg")).lower()
+    sadl_reg_coeff = float(_sadl_reg_cfg.get("coeff", 0.01))
+    sadl_reg_n_slices = int(_sadl_reg_cfg.get("n_slices", 256))
+    if sadl_reg_enabled and sadl_reg_type != "sigreg":
+        raise ValueError(f"unsupported loss.sadl_reg.type={sadl_reg_type!r} (expected 'sigreg')")
 
     # -- OPTIMIZATION
     cfgs_opt = args.get("optimization")
@@ -396,6 +410,40 @@ def main(args, resume_preempt=False):
     loss_reg_min_epoch = cfgs_opt.get("loss_reg_min_epoch", 50)
     if loss_reg_std_mult is not None:
         logger.info("Loss regulation activated")
+
+    # -- JEPA scaling v3 extensions (docs/JEPA_SCALING_V3_PLAN.md WP3b/WP4/WP7). Every key
+    # defaults to OFF; with none of them present this trainer behaves exactly as before.
+    #   optimization.mup: {enabled, base_width, base_depth, ...}   µP/CompleteP groups + init
+    #   optimization.schedule: sample + top-level `schedule:` (ScheduleConfig fields)
+    #   meta.branch_from / D_total / branch_points / trunk_end_samples
+    #   health: {enabled, every_steps, heldout_csv|k700_batch, heldout_clips, gns}
+    mup_cfg = MupConfig.from_cfg(cfgs_opt.get("mup"))
+    sample_mode = str(cfgs_opt.get("schedule") or "").lower() == "sample"
+    health_cfg = hlth.HealthConfig.from_cfg(args.get("health"))
+    branch_from = cfgs_meta.get("branch_from")
+    meta_D_total = cfgs_meta.get("D_total")
+    branch_points = cfgs_meta.get("branch_points")
+    trunk_end_samples = cfgs_meta.get("trunk_end_samples")
+    if not sample_mode:
+        for _k, _v in (
+            ("meta.branch_from", branch_from),
+            ("meta.D_total", meta_D_total),
+            ("meta.branch_points", branch_points),
+            ("meta.trunk_end_samples", trunk_end_samples),
+            ("schedule", args.get("schedule")),
+        ):
+            if _v is not None:
+                raise ValueError(f"{_k} requires optimization.schedule: sample")
+        if health_cfg.enabled:
+            raise ValueError("health.enabled requires optimization.schedule: sample")
+    else:
+        # The latest.pth.tar of this run folder always wins (same precedence as the legacy
+        # resume); branch_from is only the bootstrap of a fresh branch run.
+        if branch_from:
+            r_file = branch_from
+            load_model = True
+        if os.path.exists(os.path.join(folder, "latest.pth.tar")):
+            load_model = True
     # ----------------------------------------------------------------------- #
 
     np.random.seed(seed)
@@ -616,6 +664,95 @@ def main(args, resume_preempt=False):
         except Exception:
             pass
 
+    # -- v3 sample-indexed schedule setup. Needs world_size / batch_size, hence after the
+    #    distributed init and the image-batch adjustment above.
+    sched_cfg = None
+    sample_blob = None  # sample_state of the checkpoint this run resumes from (or None)
+    samples_seen = global_step = n_fetches = resume_itr = 0
+    fetch_B = data_world_size * batch_size  # samples per loader fetch
+    global_B = fetch_B * true_accum  # samples per optimizer step
+    branch_tgts = {}
+    end_samples = None
+    if sample_mode:
+        if cfgs_img_data is not None:
+            raise ValueError("optimization.schedule: sample does not support img_data")
+        if not ipe:
+            raise ValueError("optimization.schedule: sample needs optimization.ipe (steps per logged epoch)")
+        sched_cfg = ScheduleConfig.from_dict(args.get("schedule"))
+        if meta_D_total is not None:
+            sched_cfg = replace_cfg(sched_cfg, D_total=float(meta_D_total))
+        if branch_from and load_path is None:
+            raise FileNotFoundError(f"meta.branch_from={branch_from} does not exist")
+        if load_path is not None:
+            sample_blob = sr.peek_sample_state(load_path)
+            if sample_blob is None:
+                raise ValueError(
+                    f"{load_path} has no sample_state: sample mode only resumes from v3 "
+                    "checkpoints (use meta.pretrain_checkpoint to bootstrap weights)"
+                )
+        if branch_from:
+            if sched_cfg.D_total is None:
+                raise ValueError("meta.branch_from needs meta.D_total (or schedule.D_total)")
+            # A branch's own latest.pth.tar carries s_c; the trunk checkpoint it forks from
+            # does not -- there s_c is the checkpoint's samples_seen.
+            _sc = sample_blob.get("s_c")
+            sched_cfg = sr.make_branch_cfg(
+                sched_cfg,
+                sched_cfg.D_total,
+                int(sample_blob["samples_seen"]) if _sc is None else int(_sc),
+            )
+            if branch_points:
+                raise ValueError("meta.branch_points belongs to a trunk run, not a branch")
+        end_samples = sr.run_end_samples(sched_cfg, branch_points, trunk_end_samples)
+        branch_tgts = sr.branch_targets(sched_cfg, branch_points) if branch_points else {}
+        if sample_blob is not None:
+            samples_seen = int(sample_blob["samples_seen"])
+            global_step = int(sample_blob["global_step"])
+            n_fetches = int(sample_blob["samples_seen"]) // fetch_B
+            resume_itr = global_step % ipe
+            if sample_blob.get("s_c") is not None and sched_cfg.D_total is not None:
+                assert int(sample_blob["s_c"]) == int(
+                    sched_cfg.s_c if sched_cfg.s_c is not None else sr.cooldown_start(sched_cfg)
+                ), "checkpoint s_c disagrees with this run's cooldown start"
+        _st0 = sched_state(samples_seen, sched_cfg)
+        if _st0["B"] != global_B:
+            raise ValueError(
+                f"topology/schedule mismatch: schedule has B={_st0['B']} at s={samples_seen} but "
+                f"this launch runs {data_world_size} ranks x bs {batch_size} x accum {true_accum} "
+                f"= {global_B}. Relaunch at the width in switch.json."
+            )
+        logger.info(
+            f"SAMPLE SCHEDULE: hash={sr.schedule_hash(sched_cfg)} s={samples_seen} step={global_step} "
+            f"end={end_samples} B={global_B} D_total={sched_cfg.D_total} "
+            f"branch_targets={sorted(branch_tgts.items())} resume_from={load_path}"
+        )
+        if samples_seen >= end_samples:
+            logger.info("sample schedule already complete at this checkpoint; nothing to do")
+            torch.distributed.barrier()
+            import logging as _logging
+
+            _logging.shutdown()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
+        if rank == 0:
+            _stale = os.path.join(folder, "switch.json")
+            if os.path.exists(_stale):
+                os.replace(_stale, f"{_stale}.consumed_s{samples_seen}")
+
+    _extra_csv_cols = []
+    if sample_mode:
+        _extra_csv_cols += [
+            ("%d", "samples-seen"),
+            ("%d", "sched-B"),
+            ("%.8e", "sched-eta"),
+            ("%.8f", "sched-rho"),
+            ("%.8f", "sched-beta2"),
+            ("%.6f", "sched-lam"),
+        ]
+    if health_cfg.enabled:
+        _extra_csv_cols += [("%.6g", _c) for _c in health_cfg.active_columns()]
+
     # -- make csv_logger
     csv_logger = CSVLogger(
         log_file,
@@ -691,6 +828,8 @@ def main(args, resume_preempt=False):
         # the other candidate in the untimed gap window. loginfo-ms isolates
         # it the same way log-io-ms isolates the CSV write.
         ("%.2f", "loginfo-ms"),
+        # v3 columns (sample mode / health only) are appended AFTER loginfo-ms: columns only grow.
+        *_extra_csv_cols,
     )
     # WP1 extended metrics (metrics_v1_r<rank>.jsonl beside log_r<rank>.csv). No-op, and no
     # file, unless VJEPA_EXT_METRICS=1; legacy CSV above is unchanged either way.
@@ -731,6 +870,11 @@ def main(args, resume_preempt=False):
         n_output_distillation=n_output_distillation,
         teacher_embed_dim=teacher_embed_dim,
     )
+    if mup_cfg.enabled:
+        # Before the target deepcopy so the EMA target starts from the same (µP) weights.
+        # No-op at the reference width/depth and consumes no RNG.
+        _mup_scaled = mup_init_(encoder, predictor, mup_cfg)
+        logger.info(f"mup_init_: rescaled tensors per class {_mup_scaled}")
     target_encoder = copy.deepcopy(encoder)
 
     # Frozen teacher: an unwrapped replica on every rank (no grads -> nothing for DDP
@@ -850,6 +994,19 @@ def main(args, resume_preempt=False):
         ipe=ipe,
         total_budget_samples=total_budget_samples,
         num_epochs=num_epochs,
+        # Sample mode: world-size-invariant stream consumed via a batch_sampler. The sampler
+        # advances by the per-FETCH global batch (true_accum fetches make one optimizer step);
+        # the loader is unbounded, the trainer owns samples_seen, and a relaunch seeks to it.
+        global_stream_cfg=(
+            dict(
+                seed=seed,
+                epoch_length=cfgs_data.get("stream_epoch_length"),
+                global_batch=data_world_size * batch_size,
+                start_samples=samples_seen,
+            )
+            if sample_mode
+            else None
+        ),
     )
     # See _LOADER_KEEPALIVE at module top: without this the loader dies at
     # main()'s return and its worker-shutdown destructor runs before any exit
@@ -906,6 +1063,7 @@ def main(args, resume_preempt=False):
             betas=betas,
             eps=eps,
             param_shapes=param_shapes,
+            mup=mup_cfg if mup_cfg.enabled else None,
         )
 
     def _log_optim_groups(param_shapes=None):
@@ -932,6 +1090,8 @@ def main(args, resume_preempt=False):
     start_epoch = 0
     _hsdp_loaded = False
     _ext.event("load_start", dist_strategy=dist_strategy, load_path=load_path, p_file=p_file)
+    gns_acc = None  # set when the DDP GNS comm hook is registered (health.gns, DDP only)
+    _sample_state_in = {}  # filled by load_checkpoint from the checkpoint's sample_state
     if dist_strategy == "hsdp":
         from app.vjepa_2_1.hsdp import build_hsdp_mesh, wrap_hsdp
 
@@ -961,7 +1121,15 @@ def main(args, resume_preempt=False):
                 scaler=None,
                 is_anneal=is_anneal and not resume_anneal,
                 return_meta=True,
+                sample_state_out=_sample_state_in if sample_mode else None,
+                strict_keys=sample_mode,
             )
+            if sample_mode:
+                logger.warning(
+                    "HSDP + sample schedule: Adam moments are NOT saved or restored (optimizer "
+                    "reinitialised on resume/branch). Exact-resume and branch-exactness hold only "
+                    "under DDP; use HSDP for throughput runs, not for the branch-exactness cells."
+                )
         _hsdp_loaded = True
         _ext.event("load_model_done", start_epoch=start_epoch)
 
@@ -1066,8 +1234,13 @@ def main(args, resume_preempt=False):
         # buckets reduce collective count, helpful on Aurora xccl where backward
         # appears to be AllReduce-dominated.
         _bucket_mb = int(os.environ.get("VJEPA_DDP_BUCKET_MB", "25"))
+        _enc_bytes = sum(p.numel() * p.element_size() for p in encoder.parameters() if p.requires_grad)
+        _enc_mb = _enc_bytes / 2**20
+        _enc_bucket_mb = clamp_encoder_bucket_mb(_bucket_mb, _enc_bytes)
+        if _enc_bucket_mb != _bucket_mb:
+            logger.info(f"DDP encoder bucket_cap_mb {_bucket_mb} -> {_enc_bucket_mb} (encoder grads {_enc_mb:.1f} MB)")
         encoder = DistributedDataParallel(
-            encoder, static_graph=True, bucket_cap_mb=_bucket_mb,
+            encoder, static_graph=True, bucket_cap_mb=_enc_bucket_mb,
         )
         # Predictor static_graph=True has crashed on Polaris.
         # On Aurora this may behave differently — VJEPA_PRED_STATIC=1 opts in.
@@ -1085,7 +1258,15 @@ def main(args, resume_preempt=False):
         # baseline runs are bit-for-bit unchanged; enable only after a loss-curve
         # sanity check. Params are already bf16-autocast in compute, so the extra
         # precision loss is on the reduced gradients only.
-        if os.environ.get("VJEPA_BF16_COMM") == "1":
+        if health_cfg.enabled and health_cfg.gns and scaler is None:
+            # GNS needs the per-rank gradient norm BEFORE the all-reduce. DDP takes ONE comm
+            # hook per module, so this hook wraps the plain/bf16 all-reduce itself.
+            gns_acc = hlth.GnsAccumulator()
+            _gns_bf16 = os.environ.get("VJEPA_BF16_COMM") == "1"
+            hlth.register_gns_hook(encoder, gns_acc, bf16=_gns_bf16)
+            hlth.register_gns_hook(predictor, gns_acc, bf16=_gns_bf16)
+            logger.info(f"DDP GNS comm hook registered (encoder+predictor, bf16={_gns_bf16})")
+        elif os.environ.get("VJEPA_BF16_COMM") == "1":
             from torch.distributed.algorithms.ddp_comm_hooks import (
                 default_hooks as _ddp_hooks,
             )
@@ -1096,6 +1277,14 @@ def main(args, resume_preempt=False):
         target_encoder = DistributedDataParallel(target_encoder)
         for p in target_encoder.parameters():
             p.requires_grad = False
+
+    # µP multipliers as this run's config defines them (Optimizer.load_state_dict below would
+    # overwrite them with the checkpoint's).
+    _mup_mults = {
+        g.get("name"): (g["lr_mult"], g["wd_mult"])
+        for g in optimizer.param_groups
+        if "lr_mult" in g
+    }
 
     # DDP path: bootstrap from pretrained checkpoint (HSDP already loaded pre-wrap).
     if p_file and not _hsdp_loaded:
@@ -1150,6 +1339,8 @@ def main(args, resume_preempt=False):
                 opt=optimizer,
                 scaler=scaler,
                 is_anneal=is_anneal and not resume_anneal,
+                sample_state_out=_sample_state_in if sample_mode else None,
+                strict_keys=sample_mode,
                 # Another run's checkpoint with no latest here yet is a fresh start, not a resume.
                 require_optim=not is_foreign_bootstrap(load_path, latest_path, device),
             )
@@ -1158,7 +1349,28 @@ def main(args, resume_preempt=False):
                 with open(os.path.join(folder, REFUSED_MARKER), "w") as _f:
                     _f.write(str(_e) + "\n")
             raise
-    if load_model or os.path.exists(latest_path):
+    if sample_mode and _sample_state_in:
+        # ---- sample-mode resume checks (the peeked blob and the loaded one are the same file)
+        sr.check_sample_state(_sample_state_in, cfg=sched_cfg, stream=unsupervised_sampler)
+        if _sample_state_in.get("D_total") is not None:  # a trunk checkpoint (D_total None) may seed a branch
+            assert sched_cfg.D_total is not None and float(_sample_state_in["D_total"]) == float(
+                sched_cfg.D_total
+            ), (
+                f"D_total mismatch on resume: ckpt={_sample_state_in.get('D_total')} "
+                f"config={sched_cfg.D_total}"
+            )
+        # load_state_dict overwrites param-group hyperparameters (lr_mult/wd_mult/betas...) with
+        # the checkpoint's; the schedule rewrites lr/wd/beta2 every step, but the µP multipliers
+        # must be the ones this run's config implies.
+        if not _hsdp_loaded:
+            for _g in optimizer.param_groups:
+                if "lr_mult" in _g:
+                    _expect = _mup_mults.get(_g.get("name"))
+                    assert _expect is not None and (_g["lr_mult"], _g["wd_mult"]) == _expect, (
+                        f"µP multipliers changed across resume for group {_g.get('name')}: "
+                        f"ckpt={(_g['lr_mult'], _g['wd_mult'])} config={_expect}"
+                    )
+    if (load_model or os.path.exists(latest_path)) and not sample_mode:
         if not is_anneal or resume_anneal:
             for _ in range(start_epoch * ipe):
                 scheduler.step()
@@ -1177,7 +1389,48 @@ def main(args, resume_preempt=False):
         torch.save(obj, tmp)
         os.replace(tmp, path)
 
-    def save_checkpoint(epoch, path):
+    def _sample_blob(opt_saved):
+        if not sample_mode:
+            return None
+        return sr.build_sample_state(
+            samples_seen=samples_seen,
+            global_step=global_step,
+            itr_in_epoch=global_step % ipe,
+            B=global_B,
+            cfg=sched_cfg,
+            stream=unsupervised_sampler,
+            # Loader fetches the TRAINER has consumed (the workers run ahead by the prefetch
+            # depth, so the counter inside the collator is not the right number).
+            collator_calls=samples_seen // fetch_B,
+            rng=sr.capture_rng(device.type),
+            opt_saved=opt_saved,
+            true_accum=true_accum,
+        )
+
+    _ctl = {}
+
+    def _all_ok(ok):
+        """Unconditional all-rank AND of a success flag; every rank must call it (new_group is collective).
+
+        Runs on a CPU gloo group, not the device backend: after rank 0 alone spends seconds writing a
+        checkpoint, a tiny XCCL all_reduce returned partial sums (5 or 1 of 8) while the save had succeeded.
+        """
+        if world_size == 1:
+            return bool(ok)
+        if "pg" not in _ctl:
+            _ctl["pg"] = torch.distributed.new_group(backend="gloo")
+        t = torch.tensor([1 if ok else 0], dtype=torch.int64)
+        torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.SUM, group=_ctl["pg"])
+        n_ok = float(t.item())
+        if n_ok != float(world_size):
+            print(
+                f"[_all_ok] MISMATCH rank={rank} local_ok={bool(ok)} sum={n_ok} world={world_size} "
+                f"host={socket.gethostname()}",
+                flush=True,
+            )
+        return n_ok == float(world_size)
+
+    def save_checkpoint(epoch, path, no_overwrite=False):
         if dist_strategy == "hsdp":
             # FULL_STATE_DICT is a COLLECTIVE: every rank must enter the context
             # and call .state_dict() (rank0 receives the full dict, others empty).
@@ -1200,7 +1453,7 @@ def main(args, resume_preempt=False):
             def _publish(gen):
                 if rank != 0:
                     return
-                _atomic_torch_save(
+                save_dict = (
                     {
                         "encoder": enc_sd,
                         "predictor": pred_sd,
@@ -1214,16 +1467,22 @@ def main(args, resume_preempt=False):
                         "world_size": world_size,
                         "lr": lr,
                         "dist_strategy": "hsdp",
-                    },
-                    path,
+                    }
                 )
+                if sample_mode:
+                    save_dict["sample_state"] = _sample_blob(opt_saved=gen is not None)
+                _atomic_torch_save(save_dict, path)
+
+            if no_overwrite and os.path.exists(path):  # same path on every rank
+                logger.info(f"stable checkpoint {path} already exists; keeping it")
+                return True
 
             if path == latest_path and _optshard_on:
                 from app.vjepa_2_1.hsdp import hsdp_save_sequence, prune_optim_generations, save_optim_replica0
 
                 # If any rank fails its shard, latest is NOT republished (it keeps naming
                 # the previous complete generation); see hsdp_save_sequence.
-                _optim_gen["published"], _ = hsdp_save_sequence(
+                _optim_gen["published"], published = hsdp_save_sequence(
                     epoch=epoch,
                     device=device,
                     local_world_size=_hsdp_lws,
@@ -1237,15 +1496,17 @@ def main(args, resume_preempt=False):
                     ext=_ext,
                     logger=logger,
                 )
+                return published
             else:
                 try:
                     _publish(None)  # archives / optshard off: names no generation
                 except Exception as e:
                     logger.info(f"Encountered exception when saving checkpoint: {e}")
-            return
+                    return False
+            return True
 
         if rank != 0:
-            return
+            return True
         save_dict = {
             "encoder": encoder.state_dict(),
             "predictor": predictor.state_dict(),
@@ -1258,13 +1519,31 @@ def main(args, resume_preempt=False):
             "world_size": world_size,
             "lr": lr,
         }
+        if sample_mode:
+            save_dict["sample_state"] = _sample_blob(opt_saved=True)
+        if no_overwrite and os.path.exists(path):
+            logger.info(f"stable checkpoint {path} already exists; keeping it")
+            return True
         try:
             _atomic_torch_save(save_dict, path)
         except Exception as e:
             logger.info(f"Encountered exception when saving checkpoint: {e}")
+            return False
+        return True
 
     logger.info("Initializing loader...")
-    unsupervised_sampler.set_epoch(start_epoch)
+    if sample_mode:
+        # The stream (a batch_sampler) was seeked to samples_seen at construction; the mask
+        # generators seed their block size from a shared call counter, so put it where an
+        # uninterrupted run would be. This must precede iter(loader) (workers start there).
+        sr.collator_calls_set(mask_collator, n_fetches)
+        if sample_blob is not None:
+            if rank == 0 and sample_blob.get("rng") is not None:
+                sr.restore_rng(sample_blob["rng"], device.type)
+            else:
+                sr.reseed_rank(seed, rank, samples_seen)
+    else:
+        unsupervised_sampler.set_epoch(start_epoch)
     loader = iter(unsupervised_loader)
 
     if skip_batches > 0:
@@ -1433,6 +1712,38 @@ def main(args, resume_preempt=False):
         if _watchdog_on:
             _fh.cancel_dump_traceback_later()
 
+    # -- v3 health diagnostics: fixed held-out batch (separate mask collator so the training
+    # collator's call counter / RNG are untouched) and cross-step holders.
+    heldout_sample, heldout_n = None, 0
+    _fwd_hold = {}
+    _gns_hold = {}
+    _NAN = float("nan")
+    if health_cfg.enabled:
+        _held_collator = MaskCollator(
+            cfgs_mask=cfgs_mask,
+            dataset_fpcs=[dataset_fpcs[0]],
+            crop_size=crop_size,
+            patch_size=patch_size,
+            tubelet_size=tubelet_size,
+        )
+        heldout_sample, heldout_n = hlth.build_heldout(
+            health_cfg,
+            rank=rank,
+            world_size=world_size,
+            fps=fps,
+            fpc=dataset_fpcs[0],
+            crop_size=crop_size,
+            mask_collator=_held_collator,
+        )
+        # Symmetric availability: if ANY rank failed, nobody runs the held-out forward
+        # (its collectives would otherwise mismatch).
+        if not _all_ok(heldout_sample is not None):
+            heldout_sample, heldout_n = None, 0
+        logger.info(
+            f"health: every {health_cfg.every_steps} steps, held-out clips={heldout_n}, "
+            f"gns={'on' if gns_acc is not None else 'off'}"
+        )
+
     # Consecutive non-finite-guard skips. The guard below is a SURVIVABILITY measure for
     # rare transients (~1/400 steps, a different rank each time). A rank that is NaN on
     # EVERY step (bad tile: job 9104522 rank 895 / x4208c4s7b0n0, NaN from itr 0) makes
@@ -1468,7 +1779,11 @@ def main(args, resume_preempt=False):
     )
 
     # -- TRAINING LOOP
-    for epoch in range(start_epoch, num_epochs):
+    if sample_mode:
+        # The run is bounded by samples (end_samples), not by num_epochs; an "epoch" is ipe steps.
+        start_epoch = global_step // ipe
+    for epoch in (itertools.count(start_epoch) if sample_mode else range(start_epoch, num_epochs)):
+        _itr0, resume_itr = resume_itr, 0  # first epoch after a mid-epoch resume starts at itr0
         logger.info("Epoch %d" % (epoch + 1))
 
         loss_meter = AverageMeter()
@@ -1486,6 +1801,10 @@ def main(args, resume_preempt=False):
                 try:
                     return next(loader)
                 except StopIteration:
+                    if sample_mode:
+                        raise RuntimeError(
+                            "global-stream loader exhausted: the batch_sampler must be unbounded"
+                        )
                     logger.info("Exhausted data loaders. Refreshing...")
                     if "airstore" in dataset_type.lower():
                         unsupervised_sampler.increase_epoch()
@@ -1506,7 +1825,7 @@ def main(args, resume_preempt=False):
                             f"Exceeded max retries ({NUM_RETRIES}) when loading data."
                         ) from e
 
-        for itr in range(ipe):
+        for itr in range(_itr0, ipe):
             itr_start_time = time.time()
             # gap-ms: wall time since the PREVIOUS iteration's timed work ended
             # (its iter_elapsed_time_ms stamp) -- i.e. everything log_stats() and
@@ -1526,6 +1845,14 @@ def main(args, resume_preempt=False):
             # logger.info() call (see _prev_loginfo_ms above).
             loginfo_ms = _prev_loginfo_ms
             _watchdog_arm()  # per-rank hang stack-dump (no-op unless VJEPA_ITER_WATCHDOG_S set)
+
+            # -- v3: the whole optimisation state is a pure function of samples_seen.
+            if sample_mode:
+                st = sched_state(samples_seen, sched_cfg)
+                lambda_iter = sr.lambda_ctx_iter(samples_seen, sched_cfg)
+            else:
+                st = None
+                lambda_iter = epoch * ipe + itr
 
             sample = fetch_sample()
 
@@ -1579,9 +1906,19 @@ def main(args, resume_preempt=False):
             _want_ext_phases = _ext.want_phases()
             _fine_mark = phase_timer.mark if _want_ext_phases else sm.no_mark
 
+            # Health-step flags are pure functions of global_step (identical on every rank).
+            _health_now = sample_mode and hlth.is_health_step(global_step + 1, health_cfg)
+            _gns_now = bool(_health_now and gns_acc is not None)
+            if _gns_now:
+                gns_acc.arm(device)
+
             def train_step():
-                _new_lr = scheduler.step()
-                _new_wd = wd_scheduler.step()
+                if sample_mode:
+                    sr.apply_schedule_state(optimizer, st)
+                    _new_lr, _new_wd = st["eta"], st["lam"]
+                else:
+                    _new_lr = scheduler.step()
+                    _new_wd = wd_scheduler.step()
                 phase_timer.mark("start")
 
                 def forward_target(c, embed_dim=embed_dim_encoder):
@@ -1608,7 +1945,7 @@ def main(args, resume_preempt=False):
                         return new_h
 
                 def forward_context(clips, masks_enc, masks_pred, embed_dim=embed_dim_encoder,
-                                     mark_fwd=False):
+                                     mark_fwd=False, return_enc=False):
                     modality = "video"
                     if img_temporal_dim_size is not None:
                         if clips[0].shape[2] == img_temporal_dim_size:
@@ -1629,6 +1966,8 @@ def main(args, resume_preempt=False):
 
                         if predict_all:
                             z_context = normalize_nested(z_context, embed_dim)
+                    if return_enc:
+                        return z_pred, z_context, z
                     return z_pred, z_context
 
                 def loss_fn(z, h, masks_to_apply, cls_loss, d_weights):
@@ -1709,9 +2048,15 @@ def main(args, resume_preempt=False):
                         # old fwd-target-ms == new (fwd-target-ms + fwd-context-ms).
                         if mark_fwd:
                             phase_timer.mark("fwd_target_done")
-                        z_pred, z_context = forward_context(
-                            clips_mb, menc_mb, mpred_mb, mark_fwd=mark_fwd
-                        )
+                        if sadl_reg_enabled and sadl_reg_coeff > 0.0:
+                            z_pred, z_context, z_enc = forward_context(
+                                clips_mb, menc_mb, mpred_mb, mark_fwd=mark_fwd, return_enc=True
+                            )
+                        else:
+                            z_pred, z_context = forward_context(
+                                clips_mb, menc_mb, mpred_mb, mark_fwd=mark_fwd
+                            )
+                            z_enc = None
                         if mark_fwd:
                             _fine_mark("fwd_predictor_done")
                         loss_pred = loss_fn(
@@ -1732,15 +2077,27 @@ def main(args, resume_preempt=False):
                                 d_weights=d_weights,
                             )
                             if lambda_progressive:
-                                lambda_value_step = lambda_sched.value(
-                                    epoch * ipe + itr
-                                )
+                                lambda_value_step = lambda_sched.value(lambda_iter)
                             else:
                                 lambda_value_step = lambda_value
                             loss = loss + loss_context * lambda_value_step
+                        if z_enc is not None:
+                            # Optional SIGReg stabilization on final-layer visible encoder tokens Z_last
+                            _z_toks = [
+                                zij[:, :, -embed_dim_encoder:]
+                                for zi in z_enc
+                                for zij in zi
+                            ]
+                            _z_cat = torch.cat([t.reshape(-1, embed_dim_encoder) for t in _z_toks], dim=0)
+                            loss = loss + sadl_reg_coeff * hlth.sigreg_loss(
+                                _z_cat, n_slices=sadl_reg_n_slices
+                            )
                     if mark_fwd:
                         phase_timer.mark("fwd_context_done")
                     return loss, loss_pred, loss_context, lambda_value_step
+
+                _fwd_hold["losses"] = _forward_losses
+                _fwd_hold["target"] = forward_target
 
                 # Step 2. Backward & step.
                 #
@@ -1896,6 +2253,14 @@ def main(args, resume_preempt=False):
                 # StepEnd.step = guard decide -> apply -> zero_grad. It never calls
                 # scaler.step() on a globally rejected step, and FP16 back-off is applied
                 # identically on every rank (StepGuard.apply).
+                # v3 gradient-noise-scale ingredients: per-rank (pre-reduce) vs all-reduced |g|^2.
+                # Must run before the step guard, which zeroes the gradients.
+                if _gns_now:
+                    _gns_hold["small_sq"] = gns_acc.disarm()
+                    _gns_hold["big_sq"] = hlth.reduced_grad_sq(
+                        list(encoder.parameters()) + list(predictor.parameters())
+                    )
+
                 _dec = _step_end.step(
                     loss=loss,
                     params=list(encoder.parameters()) + list(predictor.parameters()),
@@ -1929,7 +2294,7 @@ def main(args, resume_preempt=False):
                 # Step 3. momentum update of target encoder (every step: ema_on_reject=True),
                 # then the spike-history bookkeeping (accepted + finite losses only).
                 def _ema_update():
-                    m = min(next(momentum_scheduler), ema[1])
+                    m = st["rho"] if sample_mode else min(next(momentum_scheduler), ema[1])
                     _step_info["ema_m"] = m
                     with torch.no_grad():
                         params_k = []
@@ -2001,6 +2366,95 @@ def main(args, resume_preempt=False):
             gpu_time_meter.update(gpu_etime_ms)
             data_elapsed_time_meter.update(data_elapsed_time_ms)
 
+            # -- v3 WP7 health step. Every rank enters every collective below on every health
+            # step (the gate is a pure function of global_step; availability of the held-out
+            # batch was made symmetric at setup). Diagnostics never stop a run.
+            health_vals = {c: _NAN for c in health_cfg.active_columns()}
+            if _health_now:
+                _h0 = time.time()
+                if _gns_now:
+                    _ss, _bs_ = _gns_hold.get("small_sq"), _gns_hold.get("big_sq")
+                    _sm, _bg = hlth.mean_over_ranks(
+                        [_NAN if _ss is None else float(_ss), _NAN if _bs_ is None else float(_bs_)],
+                        device,
+                        world_size,
+                    )
+                    _g = hlth.gns_estimate(_sm, _bg, batch_size * true_accum, global_B)
+                    health_vals["h-gns-g2"] = _g["g2"]
+                    health_vals["h-gns-s"] = _g["s"]
+                    health_vals["h-bnoise"] = _g["bnoise"]
+                _gns_hold.clear()
+                if heldout_sample is not None:
+                    with torch.no_grad():
+                        _hc, _hme, _hmp = load_clips(heldout_sample)
+                        _per = _hc[0].shape[0]
+                        _lsum, _feats = 0.0, []
+                        if health_cfg.sadl:
+                            _sadl_sx = torch.zeros(embed_dim_encoder, dtype=torch.float64, device=device)
+                            _sadl_sxx = torch.zeros(
+                                (embed_dim_encoder, embed_dim_encoder), dtype=torch.float64, device=device
+                            )
+                            _sadl_n = 0.0
+                        for _j0 in range(0, _per, batch_size):
+                            _sl = slice(_j0, _j0 + batch_size)
+                            _c = [x[_sl] for x in _hc]
+                            _me = [[m_[_sl] for m_ in mm] for mm in _hme]
+                            _mp = [[m_[_sl] for m_ in mm] for mm in _hmp]
+                            _out = _fwd_hold["losses"](_c, _me, _mp, mark_fwd=False)
+                            _lsum += float(_out[1]) * _c[0].shape[0]
+                            with torch.amp.autocast(
+                                device_type=device.type, dtype=dtype, enabled=mixed_precision
+                            ):
+                                _hh = _fwd_hold["target"](_c)
+                            _last = _hh[0][:, :, -embed_dim_encoder:]
+                            _feats.append(_last.float().mean(1))
+                            if health_cfg.sadl:
+                                _ptok = hlth.sample_strided_patch_tokens(
+                                    _last, health_cfg.sadl_tokens_per_clip
+                                )
+                                _sadl_sx += _ptok.sum(dim=0)
+                                _sadl_sxx += _ptok.T @ _ptok
+                                _sadl_n += float(_ptok.shape[0])
+                    health_vals["h-heldout-loss"] = hlth.mean_over_ranks(
+                        [_lsum / _per], device, world_size
+                    )[0]
+                    _X = hlth.gather_rows(torch.cat(_feats, 0), world_size)
+                    if rank == 0:
+                        _fm = hlth.feature_metrics(hlth.assemble(_X, heldout_n).cpu().numpy())
+                        health_vals["h-rankme"] = _fm["rankme"]
+                        health_vals["h-featvar"] = _fm["featvar"]
+                        health_vals["h-featvar-min"] = _fm["featvar_min"]
+                        health_vals["h-spec-top1"] = _fm["spec_top1"]
+                        health_vals["h-spec-pr"] = _fm["spec_pr"]
+                    if health_cfg.sadl:
+                        # Unconditional all_reduce(SUM) entered by every rank on health steps
+                        _gsx, _gsxx, _gn = hlth.reduce_sadl_moments(
+                            _sadl_sx, _sadl_sxx, _sadl_n, world_size
+                        )
+                        if rank == 0:
+                            _sm_sadl = hlth.sadl_from_moments(
+                                _gsx, _gsxx, _gn, gamma=health_cfg.sadl_gamma
+                            )
+                            health_vals["h-sadl-fh"] = _sm_sadl["sadl_fh"]
+                            health_vals["h-sadl-fexc"] = _sm_sadl["sadl_fexc"]
+                            health_vals["h-patch-rankme"] = _sm_sadl["patch_rankme"]
+                logger.info(
+                    f"[health] step {global_step + 1} s={samples_seen}: "
+                    + " ".join(f"{k}={v:.5g}" for k, v in health_vals.items())
+                    + f" ({time.time() - _h0:.1f}s)"
+                )
+            _fwd_hold.clear()
+
+            # Row values appended after loginfo-ms. samples-seen / sched-* describe the state
+            # APPLIED in this step (s at step start); health columns are NaN off health steps.
+            _extra_csv_vals = []
+            if sample_mode:
+                _extra_csv_vals += [
+                    samples_seen, st["B"], st["eta"], st["rho"], st["beta2"], st["lam"],
+                ]
+            if health_cfg.enabled:
+                _extra_csv_vals += [health_vals[c] for c in health_cfg.active_columns()]
+
             # -- Logging
             def log_stats():
                 nonlocal _prev_log_io_ms
@@ -2046,6 +2500,7 @@ def main(args, resume_preempt=False):
                     phase_fwd_context_encoder,
                     phase_fwd_context_predictor,
                     loginfo_ms,
+                    *_extra_csv_vals,
                 )
                 # Isolates the Lustre open/append/close from the rest of the
                 # untimed gap; reported on the NEXT row (see log_io_ms above).
@@ -2100,6 +2555,12 @@ def main(args, resume_preempt=False):
                             data_elapsed_time_meter.avg,
                         )
                     )
+                    if sample_mode:
+                        logger.info(
+                            "[sched] s=%d step=%d B=%d eta=%.4e rho=%.6f beta2=%.5f lam=%.4f phase=%s"
+                            % (samples_seen, global_step, st["B"], st["eta"], st["rho"],
+                               st["beta2"], st["lam"], st["phase"])
+                        )
                 # Isolates the periodic logger.info() stdout write (also on
                 # Lustre, per-rank `rank.%r.out`) from the rest of the untimed
                 # gap; reported on the NEXT row, same one-row deferral as
@@ -2125,6 +2586,58 @@ def main(args, resume_preempt=False):
                 _first_step_done = True
                 _ext.event("first_step", epoch=epoch + 1, itr=itr)
             _watchdog_disarm()  # iter completed within the deadline — cancel the stack-dump timer
+
+            if sample_mode:
+                # samples_seen is trainer-owned; everything below is a pure function of
+                # (s_prev, samples_seen, sched_cfg) so every rank takes the same branch.
+                s_prev = samples_seen
+                samples_seen += global_B
+                global_step += 1
+                n_fetches += true_accum
+                _ep_done = global_step // ipe
+
+                # (1) trunk: stable, never-deleted checkpoint at each s_c(D_k) = 0.85*D_k
+                for _sc, _D in sr.branch_hits(s_prev, samples_seen, branch_tgts):
+                    _bp = os.path.join(folder, sr.branch_ckpt_name(_sc, _D))
+                    if not _all_ok(save_checkpoint(_ep_done, _bp, no_overwrite=True)):
+                        raise RuntimeError(f"failed to write branch checkpoint {_bp}")
+                    logger.info(f"BRANCH CKPT s_c={_sc} (D={int(_D)}): {_bp}")
+
+                # (2) end of run
+                if samples_seen >= end_samples:
+                    if samples_seen != end_samples:
+                        logger.warning(
+                            f"run ended at samples_seen={samples_seen} != end_samples={end_samples}"
+                        )
+                    if not _all_ok(save_checkpoint(_ep_done, latest_path)):
+                        raise RuntimeError("failed to write the final checkpoint")
+                    torch.distributed.barrier()
+                    logger.info(f"SAMPLE RUN COMPLETE at s={samples_seen} (step {global_step})")
+                    import logging as _logging
+
+                    _logging.shutdown()
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(0)
+
+                # (3) batch switch: checkpoint exactly at the threshold, record it, exit 42.
+                # The relaunch (new topology) seeks the stream to samples_seen; B is NEVER
+                # changed in a live process.
+                _tpn = int(os.environ.get("PALS_LOCAL_SIZE") or os.environ.get("LOCAL_WORLD_SIZE") or 12)
+                _plan = sr.plan_switch(s_prev, samples_seen, sched_cfg, batch_size * true_accum, _tpn)
+                if _plan is not None:
+                    if not _all_ok(save_checkpoint(_ep_done, latest_path)):
+                        raise RuntimeError("failed to write the batch-switch checkpoint")
+                    if rank == 0:
+                        sr.write_switch_json(os.path.join(folder, "switch.json"), _plan, latest_path)
+                    torch.distributed.barrier()
+                    logger.info(f"BATCH SWITCH at s={samples_seen}: {_plan}; exiting {sr.EXIT_SWITCH}")
+                    import logging as _logging
+
+                    _logging.shutdown()
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(sr.EXIT_SWITCH)
             # NOTE: the old hard `assert not np.isnan(loss)` is intentionally removed.
             # A non-finite loss is now handled SYMMETRICALLY above (all-reduce MIN finite
             # flag -> every rank skips the step together) instead of crashing the job. The
@@ -2133,9 +2646,11 @@ def main(args, resume_preempt=False):
 
         # -- Save Checkpoint
         logger.info("avg. loss %.3f" % loss_meter.avg)
-        if (epoch + 1) % CHECKPOINT_FREQ == 0 or epoch == (num_epochs - 1):
+        if sample_mode or (epoch + 1) % CHECKPOINT_FREQ == 0 or epoch == (num_epochs - 1):
             _ext.event("save_start", epoch=epoch + 1, path=latest_path)
-            save_checkpoint(epoch + 1, latest_path)
+            _saved = save_checkpoint(epoch + 1, latest_path)
+            if sample_mode and not _all_ok(_saved):
+                raise RuntimeError("failed to write the epoch checkpoint")
             _ext.event("save_done", epoch=epoch + 1, path=latest_path)
             if save_every_freq > 0 and (epoch + 1) % save_every_freq == 0:
                 save_every_file = f"e{epoch}.pth.tar"
@@ -2161,7 +2676,7 @@ def main(args, resume_preempt=False):
             # own #PBS walltime minus a safety margin). If the budget var isn't set,
             # falls back to the original always-exit-after-1-epoch behavior so any
             # other caller is unaffected.
-            if os.environ.get("VJEPA_EXIT_AFTER_CKPT") == "1" and (epoch + 1) < num_epochs:
+            if os.environ.get("VJEPA_EXIT_AFTER_CKPT") == "1" and (sample_mode or (epoch + 1) < num_epochs):
                 _budget_s = float(os.environ.get("VJEPA_SLICE_BUDGET_S", "0") or 0)
                 if _budget_s <= 0:
                     logger.info(

@@ -74,6 +74,10 @@ class VisionTransformerPredictor(nn.Module):
             all_hierarchical_layers = [4, 11, 17, 23]
         elif depth == 40:
             all_hierarchical_layers = [9, 19, 29, 39]
+        else:
+            # Generic rule for ladder depths (e.g. 6, 16): layer i -> floor((i+1)*depth/4) - 1.
+            # The table entries above are kept as-is (the rule does not reproduce depth 24).
+            all_hierarchical_layers = [((i + 1) * depth) // 4 - 1 for i in range(4)]
 
         n_output_distillation = kwargs.get("n_output_distillation", len(all_hierarchical_layers))
         self.hierarchical_layers = all_hierarchical_layers[-n_output_distillation:]

@@ -133,6 +133,37 @@ def _sdp_kernel_ctx():
     return contextlib.nullcontext()
 
 
+class FrameCausalMask:
+    """Explicit canonical frame-causal attention: `n_frames` frames of `tokens_per_frame` tokens each;
+    token i may attend to token j iff frame(j) <= frame(i) (== build_action_block_causal_attention_mask).
+
+    The ONLY mask form that ACRoPEAttention may serve without reading mask contents (chunked maskless
+    per-frame attention). A dense tensor is always applied as given. `dense()` materializes the bool
+    mask lazily, on the requested device, once per descriptor (the predictor builds one descriptor per
+    forward, so the fallback materializes at most once per forward, never on the host)."""
+
+    __slots__ = ("n_frames", "tokens_per_frame", "_dense")
+
+    def __init__(self, n_frames, tokens_per_frame):
+        self.n_frames = int(n_frames)
+        self.tokens_per_frame = int(tokens_per_frame)
+        self._dense = {}
+
+    def __repr__(self):
+        return f"FrameCausalMask(n_frames={self.n_frames}, tokens_per_frame={self.tokens_per_frame})"
+
+    @property
+    def n_tokens(self):
+        return self.n_frames * self.tokens_per_frame
+
+    def dense(self, device):
+        key = str(device)
+        if key not in self._dense:
+            frame = torch.arange(self.n_tokens, device=device) // self.tokens_per_frame
+            self._dense[key] = frame[:, None] >= frame[None, :]
+        return self._dense[key]
+
+
 def build_action_block_causal_attention_mask(T, H, W, add_tokens=1):
     N_T = add_tokens + (H * W)
     N = T * N_T
@@ -369,20 +400,24 @@ class ACRoPEAttention(nn.Module):
             k = merge_(k, action_k)
             v = merge_(v, action_v)
 
-        # The chunked-flash path only applies to the block-causal attn_mask
-        # shape built by build_action_block_causal_attention_mask (T frames of
-        # N_T = action_tokens + H*W tokens each) with is_causal=False -- that's
-        # the only mask shape this module is ever called with (see
-        # src/models/ac_predictor.py). _AC_USE_XPU_FLASH defaults ON but is a no-op
-        # whenever the inputs are ineligible (non-XPU, dtype, head_dim, dropout).
+        # The chunked-flash path never reads mask contents, so it is taken ONLY for an explicit
+        # FrameCausalMask descriptor that is canonical for this call (T frames of
+        # N_T = action_tokens + H*W tokens, covering all N tokens) with is_causal=False. A dense
+        # tensor -- even a canonical one -- is always applied as given via masked SDPA.
+        # _AC_USE_XPU_FLASH defaults ON but is a no-op whenever the inputs are ineligible
+        # (non-XPU, dtype, head_dim, dropout); the descriptor is then materialized densely.
+        frame_causal = attn_mask if isinstance(attn_mask, FrameCausalMask) else None
+        if frame_causal is not None and frame_causal.n_tokens != N:
+            raise ValueError(f"{frame_causal} covers {frame_causal.n_tokens} tokens, sequence has {N}")
         N_T = action_tokens + H * W if (H is not None and W is not None) else None
         use_chunked_flash = (
             _AC_USE_XPU_FLASH
-            and attn_mask is not None
+            and frame_causal is not None
             and not self.is_causal
             and T is not None
             and N_T is not None
-            and T * N_T == N
+            and frame_causal.n_frames == T
+            and frame_causal.tokens_per_frame == N_T
             # Only chunk when the fused kernel will really run (XPU, bf16/fp16, supported
             # head_dim, no dropout). Otherwise keep the single masked call exactly as upstream:
             # CPU/CUDA and ineligible XPU inputs are unchanged by the default-on flag.
@@ -392,6 +427,8 @@ class ACRoPEAttention(nn.Module):
             x = _ac_chunked_block_causal_sdpa(q, k, v, T=T, N_T=N_T, dropout_p=self.proj_drop_prob)
             attn = None
         elif attn_mask is not None or self.use_sdpa:
+            if frame_causal is not None:
+                attn_mask = frame_causal.dense(x.device)
             with _sdp_kernel_ctx():
                 x = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
@@ -641,6 +678,8 @@ class ACBlock(nn.Module):
         if isinstance(self.attn, ACRoPEAttention):
             y = self.attn(y, mask=mask, attn_mask=attn_mask, T=T, H=H, W=W, action_tokens=action_tokens)
         else:
+            if isinstance(attn_mask, FrameCausalMask):  # plain Attention takes dense masks only
+                attn_mask = attn_mask.dense(y.device)
             y = self.attn(y, mask=mask, attn_mask=attn_mask)
         x = x + self.drop_path(y)
         y = self.norm2(x)

@@ -111,15 +111,22 @@ def load_encoder_state_dict(model, state_dict, *, source: str = "", strict_fract
     return msg
 
 
-def robust_checkpoint_loader(r_path: str, map_location: MAP_LOCATION = "cpu", max_retries: int = 3) -> Any:
+def robust_checkpoint_loader(
+    r_path: str, map_location: MAP_LOCATION = "cpu", max_retries: int = 3, mmap: bool = False
+) -> Any:
     """
     Loads a checkpoint from a path, retrying up to max_retries times if the checkpoint is not found.
+
+    mmap=True defers tensor materialization to first access instead of eagerly
+    loading the whole checkpoint into host RAM -- see app/vjepa_droid/utils.py's
+    load_pretrained() call site for why this matters there (every one of N
+    ranks on a node loading unused optimizer state at ppn=12 can OOM the node).
     """
     retries = 0
 
     while retries < max_retries:
         try:
-            return torch.load(r_path, map_location=map_location)
+            return torch.load(r_path, map_location=map_location, mmap=mmap or None)
         except Exception as e:
             logger.warning(f"Encountered exception when loading checkpoint {e}")
             retries += 1

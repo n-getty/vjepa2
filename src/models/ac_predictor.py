@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 from src.models.utils.modules import ACBlock as Block
-from src.models.utils.modules import build_action_block_causal_attention_mask
+from src.models.utils.modules import FrameCausalMask
 from src.utils.tensors import trunc_normal_
 
 
@@ -43,11 +43,15 @@ class VisionTransformerPredictorAC(nn.Module):
         use_rope=True,
         action_embed_dim=7,
         use_extrinsics=False,
+        n_embodiments=0,
+        residual_prediction=False,
         **kwargs
     ):
         super().__init__()
         self.is_frame_causal = is_frame_causal
         self.use_extrinsics = use_extrinsics
+        self.n_embodiments = int(n_embodiments)
+        self.residual_prediction = bool(residual_prediction)
 
         # Map input to predictor dimension
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
@@ -68,6 +72,9 @@ class VisionTransformerPredictorAC(nn.Module):
         self.grid_height = img_size[0] // self.patch_size
         self.grid_width = img_size[1] // self.patch_size
         self.use_activation_checkpointing = use_activation_checkpointing
+        # Selective recompute (VJEPA_AC_CKPT_EVERY, set by the trainer): checkpoint block i iff
+        # i % k == 0. 1 = every block (the only behaviour before WP7).
+        self.activation_checkpoint_every = 1
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
 
@@ -105,16 +112,29 @@ class VisionTransformerPredictorAC(nn.Module):
         self.init_std = init_std
         self.apply(self._init_weights)
         self._rescale_blocks()
+        if self.residual_prediction:
+            # Zero-init final projection so residual AC is numerically identical
+            # to persistence (copy frame t -> t+1) at initialization (§4.4).
+            nn.init.zeros_(self.predictor_proj.weight)
+            if self.predictor_proj.bias is not None:
+                nn.init.zeros_(self.predictor_proj.bias)
 
-        attn_mask = None
-        if self.is_frame_causal:
-            grid_depth = self.num_frames // self.tubelet_size
-            grid_height = self.img_height // self.patch_size
-            grid_width = self.img_width // self.patch_size
-            attn_mask = build_action_block_causal_attention_mask(
-                grid_depth, grid_height, grid_width, add_tokens=3 if use_extrinsics else 2
-            )
-        self.attn_mask = attn_mask
+        # Optional embodiment/corpus-id embedding (default 0 -> NO new parameters, so
+        # existing checkpoints load strict). Added to the action and state tokens.
+        # The id arrives in extrinsics[:, 0, 0] (see OpenHACVideoDataset: extrinsics
+        # is an otherwise-unused placeholder already threaded through every call
+        # site). Zero-initialised so a fresh model is exactly id-blind at step 0, and
+        # ids that never occur in training keep an exactly-zero row (zero grad, and
+        # AdamW weight decay of 0 stays 0).
+        if self.n_embodiments > 0:
+            self.embodiment_embed = nn.Embedding(self.n_embodiments, predictor_embed_dim)
+            nn.init.zeros_(self.embodiment_embed.weight)
+
+        # Frame-causal attention is passed to the blocks as an explicit FrameCausalMask descriptor
+        # built per forward (== build_action_block_causal_attention_mask sliced to the sequence).
+        # No dense [N, N] mask is held here: nothing to slice + copy host->device every forward,
+        # and nothing for DDP to broadcast. Eligible kernels use the descriptor directly; the
+        # fallback materializes the dense mask lazily on device, once per forward.
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
@@ -135,8 +155,9 @@ class VisionTransformerPredictorAC(nn.Module):
 
     def forward(self, x, actions, states, extrinsics=None):
         """
-        :param x: context tokens
+        :param x: context tokens `[B, T * H * W, embed_dim]`
         """
+        x_in = x
         # Map tokens to predictor dimensions
         x = self.predictor_embed(x)
         B, N_ctxt, D = x.size()
@@ -145,6 +166,14 @@ class VisionTransformerPredictorAC(nn.Module):
         # Interleave action tokens
         s = self.state_encoder(states).unsqueeze(2)
         a = self.action_encoder(actions).unsqueeze(2)
+        if self.n_embodiments > 0:
+            if extrinsics is None:
+                eid = torch.zeros(B, dtype=torch.long, device=x.device)
+            else:
+                eid = extrinsics[:, 0, 0].round().long().clamp_(0, self.n_embodiments - 1)
+            e_emb = self.embodiment_embed(eid)[:, None, None, :].to(a.dtype)  # [B,1,1,D]
+            a = a + e_emb
+            s = s + e_emb
         x = x.view(B, T, self.grid_height * self.grid_width, D)  # [B, T, H*W, D]
         if self.use_extrinsics:
             e = self.extrinsics_encoder(extrinsics).unsqueeze(2)
@@ -153,11 +182,13 @@ class VisionTransformerPredictorAC(nn.Module):
             x = torch.cat([a, s, x], dim=2).flatten(1, 2)  # [B, T*(H*W+2), D]
 
         cond_tokens = 3 if self.use_extrinsics else 2
-        attn_mask = self.attn_mask[: x.size(1), : x.size(1)].to(x.device, non_blocking=True)
+        attn_mask = None
+        if self.is_frame_causal:
+            attn_mask = FrameCausalMask(T, cond_tokens + self.grid_height * self.grid_width)
 
         # Fwd prop
         for i, blk in enumerate(self.predictor_blocks):
-            if self.use_activation_checkpointing:
+            if self.use_activation_checkpointing and i % self.activation_checkpoint_every == 0:
                 x = torch.utils.checkpoint.checkpoint(
                     blk,
                     x,
@@ -186,6 +217,8 @@ class VisionTransformerPredictorAC(nn.Module):
 
         x = self.predictor_norm(x)
         x = self.predictor_proj(x)
+        if self.residual_prediction:
+            x = x_in + x
 
         return x
 

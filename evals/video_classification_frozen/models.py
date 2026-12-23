@@ -169,10 +169,30 @@ def init_module(
             for p in blk.parameters():
                 p.requires_grad = True
                 trainable += p.numel()
+        # Unfreeze final output norm (V-JEPA 2.1 norms_block[-1] or standard norm / post_layernorm / layernorm)
+        unfrozen_norms = []
+        norms_block = getattr(owner, "norms_block", None)
+        if norms_block is not None and len(norms_block) > 0:
+            last_norm = norms_block[-1]
+            last_norm.train()
+            for p in last_norm.parameters():
+                p.requires_grad = True
+                trainable += p.numel()
+            unfrozen_norms.append("norms_block[-1]")
+        else:
+            for norm_attr in ("norm", "fc_norm", "layernorm", "post_layernorm"):
+                norm_mod = getattr(owner, norm_attr, None)
+                if norm_mod is not None and isinstance(norm_mod, torch.nn.Module):
+                    norm_mod.train()
+                    for p in norm_mod.parameters():
+                        p.requires_grad = True
+                        trainable += p.numel()
+                    unfrozen_norms.append(norm_attr)
+                    break
         logger.info(
-            "PARTIAL UNFREEZE: last %d/%d encoder blocks trainable "
-            "(%d params) on %s; earlier blocks/patch-embed/norms stay frozen.",
-            n, len(blocks), trainable, type(owner).__name__,
+            "PARTIAL UNFREEZE: last %d/%d encoder blocks + norms=%s trainable "
+            "(%d params) on %s; earlier blocks/patch-embed stay frozen.",
+            n, len(blocks), unfrozen_norms, trainable, type(owner).__name__,
         )
     print(model)
     return model

@@ -46,7 +46,12 @@ def init_data(
     ipe=None,
     total_budget_samples=None,
     num_epochs=None,
+    global_stream_cfg=None,
 ):
+    if global_stream_cfg is not None and data.lower() not in ("videodataset", "tarindexeddataset"):
+        raise ValueError(
+            f"global_stream_cfg is only supported for data=VideoDataset or TarIndexedDataset, got {data!r}"
+        )
     if data.lower() == "imagenet":
         from src.datasets.imagenet1k import make_imagenet1k
 
@@ -96,6 +101,36 @@ def init_data(
             return_sample_path=return_sample_path,
             train_frac=train_frac,
             subset_seed=subset_seed,
+            global_stream_cfg=global_stream_cfg,
+        )
+
+    elif data.lower() == "tarindexeddataset":
+        from src.datasets.tar_index import make_tarindexed_dataset
+
+        dataset, data_loader, dist_sampler = make_tarindexed_dataset(
+            index_paths=root_path,
+            batch_size=batch_size,
+            frames_per_clip=clip_len or (dataset_fpcs[0] if dataset_fpcs else 16),
+            dataset_fpcs=dataset_fpcs,
+            frame_step=frame_sample_rate,
+            duration=duration,
+            fps=fps,
+            num_clips=num_clips,
+            random_clip_sampling=random_clip_sampling,
+            allow_clip_overlap=allow_clip_overlap,
+            filter_short_videos=filter_short_videos,
+            filter_long_videos=filter_long_videos,
+            shared_transform=shared_transform,
+            transform=transform,
+            datasets_weights=datasets_weights,
+            collator=collator,
+            num_workers=num_workers,
+            pin_mem=pin_mem,
+            persistent_workers=persistent_workers,
+            world_size=world_size,
+            rank=rank,
+            min_clip_std=min_clip_std,
+            global_stream_cfg=global_stream_cfg,
         )
 
     elif data.lower() == "webdataset":

@@ -225,9 +225,17 @@ def test_flag_on_wired_path_matches_flag_off_reference(T, H, W, action_tokens, d
     out_off = attn_off(x, mask=None, attn_mask=attn_mask, T=T, H=H, W=W, action_tokens=action_tokens)
 
     # ac_flash_flag_on fixture already set _AC_USE_XPU_FLASH=True; attn_on's
-    # forward will take the use_chunked_flash branch since attn_mask is not
-    # None and is_causal=False.
-    out_on = attn_on(x, mask=None, attn_mask=attn_mask, T=T, H=H, W=W, action_tokens=action_tokens)
+    # forward takes the use_chunked_flash branch because it is handed the explicit
+    # canonical FrameCausalMask descriptor (a dense tensor is never chunked).
+    calls = []
+    real = modules_mod._ac_chunked_block_causal_sdpa
+    modules_mod._ac_chunked_block_causal_sdpa = lambda *a, **k: calls.append(1) or real(*a, **k)
+    try:
+        desc = modules_mod.FrameCausalMask(T, action_tokens + H * W)
+        out_on = attn_on(x, mask=None, attn_mask=desc, T=T, H=H, W=W, action_tokens=action_tokens)
+    finally:
+        modules_mod._ac_chunked_block_causal_sdpa = real
+    assert calls == [1]
 
     max_abs = (out_off - out_on).abs().max().item()
     assert torch.allclose(out_off, out_on, atol=1e-5, rtol=1e-5), (

@@ -93,6 +93,7 @@ def make_videodataset(
     train_frac=1.0,
     subset_seed=0,
     shuffle=True,
+    global_stream_cfg=None,
 ):
     dataset = VideoDataset(
         data_paths=data_paths,
@@ -115,6 +116,7 @@ def make_videodataset(
         subset_seed=subset_seed,
     )
 
+    base_dataset = dataset
     log_dir = pathlib.Path(log_dir) if log_dir else None
     if log_dir:
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -128,6 +130,41 @@ def make_videodataset(
         )
 
     logger.info("VideoDataset dataset created")
+
+    if global_stream_cfg is not None:
+        # Opt-in (JEPA scaling v3): world-size-invariant sample stream consumed through a
+        # batch_sampler. The trainer owns samples_seen and passes start_samples on
+        # (re)launch; B is fixed for the life of the process. The third return value is
+        # the GlobalStream (it has no set_epoch -- callers in this mode don't use one).
+        from src.datasets.global_stream import GlobalStream, GlobalStreamBatchSampler
+
+        gcfg = dict(global_stream_cfg)
+        stream = GlobalStream.from_dataset(
+            base_dataset, seed=gcfg.get("seed", 0), epoch_length=gcfg.get("epoch_length")
+        )
+        batch_sampler = GlobalStreamBatchSampler(
+            stream,
+            gcfg["global_batch"],
+            rank,
+            world_size,
+            start_samples=gcfg.get("start_samples", 0),
+            num_steps=gcfg.get("num_steps"),
+        )
+        data_loader = torch.utils.data.DataLoader(
+            dataset,
+            collate_fn=collator,
+            batch_sampler=batch_sampler,
+            pin_memory=pin_mem,
+            num_workers=num_workers,
+            persistent_workers=(num_workers > 0) and persistent_workers,
+        )
+        logger.info(
+            f"VideoDataset global-stream loader: global_batch={gcfg['global_batch']} "
+            f"start_samples={gcfg.get('start_samples', 0)} n={stream.n} "
+            f"epoch_length={stream.epoch_length} weighted={stream.weights is not None}"
+        )
+        return dataset, data_loader, stream
+
     # seed= was previously omitted, so DistributedSampler used its torch default
     # of 0 and every "seed" of a probe sweep saw the SAME sample order -- only
     # head init varied. Deriving it from the probe seed makes a seed sweep vary

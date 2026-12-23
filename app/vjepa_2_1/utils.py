@@ -210,6 +210,8 @@ def load_checkpoint(
     is_anneal=False,
     return_meta=False,
     require_optim=False,
+    sample_state_out=None,
+    strict_keys=False,
 ):
     """require_optim=True refuses (OptimResumeRefused) to continue a run past epoch 0
     with a fresh optimizer unless VJEPA_ALLOW_COLD_OPTIM=epoch:<epoch> is set.
@@ -221,6 +223,34 @@ def load_checkpoint(
     optim_generation = checkpoint.get("optim_generation")
     if optim_generation is not None and not isinstance(optim_generation, str):
         raise ValueError(f"{r_path}: malformed optim_generation {optim_generation!r}")
+    if sample_state_out is not None and checkpoint.get("sample_state") is not None:
+        sample_state_out.update(checkpoint["sample_state"])
+    if strict_keys:
+        # Sample-indexed schedule runs: the default path below substitutes mismatched-shape
+        # keys with the fresh init and tolerates missing/unexpected keys (strict=False). That is
+        # a silent wrong-results class; here every key must match exactly.
+        for name, mod in (("encoder", encoder), ("predictor", predictor), ("target_encoder", target_encoder)):
+            if mod is None:
+                continue
+            sd = checkpoint[name]
+            mine = mod.state_dict()
+            missing, unexpected = sorted(set(mine) - set(sd)), sorted(set(sd) - set(mine))
+            bad_shape = [k for k in mine if k in sd and sd[k].shape != mine[k].shape]
+            assert not (missing or unexpected or bad_shape), (
+                f"strict checkpoint load of {name} failed: missing={missing[:5]} "
+                f"unexpected={unexpected[:5]} shape_mismatch={bad_shape[:5]}"
+            )
+            mod.load_state_dict(sd, strict=True)
+        if opt is not None:
+            assert checkpoint.get("opt") is not None, "strict load: checkpoint has no optimizer state"
+            opt.load_state_dict(checkpoint["opt"])  # ValueError on group mismatch propagates
+        if scaler is not None and checkpoint.get("scaler") is not None:
+            scaler.load_state_dict(checkpoint["scaler"])
+        epoch = 0 if is_anneal else checkpoint["epoch"]
+        logger.info(f"strict load OK from {r_path} (epoch field {epoch})")
+        del checkpoint
+        out = (encoder, predictor, target_encoder, opt, scaler, epoch)
+        return out + ({"optim_generation": optim_generation},) if return_meta else out
 
     epoch = 0
     if not is_anneal:
@@ -567,6 +597,7 @@ def init_opt(
     eps=1e-8,
     zero_init_bias_wd=True,
     param_shapes=None,
+    mup=None,
 ):
     """param_shapes: {"encoder.<fqn>"/"predictor.<fqn>": shape} captured BEFORE an FSDP
     wrap (train.py's _pre_wrap_shapes). Required when the modules are FSDP-wrapped
@@ -607,6 +638,23 @@ def init_opt(
             "weight_decay": 0,
         },
     ]
+
+    if mup is not None and mup.enabled:
+        if param_shapes is not None:
+            # µP classifies parameters by shape; FSDP exposes 1-D shard views.
+            raise NotImplementedError("optimization.mup is not supported with VJEPA_DIST_STRATEGY=hsdp")
+        from src.utils.mup import build_mup_param_groups
+
+        param_groups = build_mup_param_groups(
+            encoder, predictor, mup, zero_init_bias_wd=zero_init_bias_wd, eps=eps
+        )
+        logger.info(
+            "mup param groups: "
+            + ", ".join(
+                f"{g['name']}(lr_mult={g['lr_mult']:.4g},wd_mult={g['wd_mult']:.4g},n={len(g['params'])})"
+                for g in param_groups
+            )
+        )
 
     if use_radamw:
         from src.utils.adamw import AdamW as RAdamW

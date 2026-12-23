@@ -453,11 +453,39 @@ def vit_small(patch_size=16, **kwargs):
     return model
 
 
+def vit_mid(patch_size=16, **kwargs):
+    model = VisionTransformer(
+        patch_size=patch_size,
+        embed_dim=576,
+        depth=12,
+        num_heads=9,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
+    return model
+
+
 def vit_base(patch_size=16, **kwargs):
     model = VisionTransformer(
         patch_size=patch_size,
         embed_dim=768,
         depth=12,
+        num_heads=12,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
+    return model
+
+
+def vit_base24(patch_size=16, **kwargs):
+    model = VisionTransformer(
+        patch_size=patch_size,
+        embed_dim=768,
+        depth=24,
         num_heads=12,
         mlp_ratio=4,
         qkv_bias=True,
@@ -615,7 +643,9 @@ VIT_EMBED_DIMS = {
     "vit_synthetic": 1,
     "vit_tiny": 192,
     "vit_small": 384,
+    "vit_mid": 576,
     "vit_base": 768,
+    "vit_base24": 768,
     "vit_large": 1024,
     "vit_huge": 1280,
     "vit_giant": 1408,
